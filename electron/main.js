@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, safeStorage, shell, dialog, clipboard, screen, net } = require('electron');
+const { app, BrowserWindow, ipcMain, session, safeStorage, shell, dialog, clipboard, screen, net, nativeImage } = require('electron');
 const fs = require('fs');
 const http = require('http');
 const crypto = require('crypto');
@@ -132,21 +132,68 @@ async function dumpWindowDom(win, platformId) {
   return { outFile, frameCount: frameDumps.length, totalControls: frameDumps.reduce((t, x) => t + x.count, 0) };
 }
 
-/** 从已登录的平台窗口自动抓取账号真实昵称与头像（本地转轻量 DataURL 离线可用，不含任何敏感凭据） */
-async function extractWindowProfile(win, platform = '') {
+/** 把任意光栅头像 Buffer 压缩成 96x96 轻量 JPEG DataURL（~4KB，绝不因原图 >80KB 被丢弃，离线永久可用） */
+function compressAvatarBuffer(buf, mime = '') {
+  if (!buf || buf.length < 100 || buf.length > 2 * 1024 * 1024) return '';
+  try {
+    if (nativeImage && typeof nativeImage.createFromBuffer === 'function') {
+      const img = nativeImage.createFromBuffer(buf);
+      if (img && !img.isEmpty()) {
+        const sz = img.getSize();
+        const scaled = (sz.width > 96 || sz.height > 96) ? img.resize({ width: 96, height: 96, quality: 'good' }) : img;
+        const jpg = scaled.toJPEG(85);
+        if (jpg && jpg.length > 100 && jpg.length <= 60000) {
+          return `data:image/jpeg;base64,${jpg.toString('base64')}`;
+        }
+      }
+    }
+  } catch { /* fallback below */ }
+  if (buf.length <= 80000 && /^image\/(?:png|jpe?g|webp|gif|avif)/i.test(mime)) {
+    return `data:${mime.split(';')[0]};base64,${buf.toString('base64')}`;
+  }
+  return '';
+}
+
+/** 从已登录的平台窗口自动抓取账号真实昵称与头像（支持 img / googleusercontent / CSS background-image，并压缩为轻量 DataURL） */
+async function extractWindowProfile(win, platform = '', hintProfile = null) {
   if (!win || win.isDestroyed()) return { displayName: '', avatar: '' };
   try {
     const raw = await win.webContents.executeJavaScript(`(() => {
       let displayName = '';
       let avatarUrl = '';
-      // 1. Google 系（Flow / Vids）：从右上角 Google 帳戶 图标读取真实昵称与头像
-      const gBtn = document.querySelector('flow-header-user-icon, [aria-label*="Google 帳戶"], [aria-label*="Google 账号"], [aria-label*="Google Account" i]');
-      if (gBtn) {
+      const cleanBgUrl = (el) => {
+        if (!el) return '';
+        const bg = getComputedStyle(el).backgroundImage || '';
+        const m = /url\\(["']?(https?:[^"')]+|data:image\\/[^"')]+)["']?\\)/i.exec(bg);
+        return m && m[1] ? m[1] : '';
+      };
+      // 1. Google 系（Flow / Vids）：从右上角 Google 帳戶 图标或任意 googleusercontent 头像读取真实昵称与头像
+      const gNodes = Array.from(document.querySelectorAll('flow-header-user-icon, [aria-label*="Google 帳戶"], [aria-label*="Google 账号"], [aria-label*="Google Account" i]'));
+      for (const gBtn of gNodes) {
         const al = (gBtn.getAttribute('aria-label') || (gBtn.querySelector('[aria-label]') && gBtn.querySelector('[aria-label]').getAttribute('aria-label')) || '').replace(/\\s+/g, ' ').trim();
-        const m = /(?:Google\\s*(?:帳戶|账号|Account))[：:\\s]+([^(\\n,]+)/i.exec(al);
-        if (m && m[1]) displayName = m[1].trim();
-        const gImg = gBtn.querySelector('img');
-        if (gImg && gImg.src && /^https?:|^data:image/i.test(gImg.src)) avatarUrl = gImg.src;
+        if (!displayName) {
+          const m = /(?:Google\\s*(?:帳戶|账号|Account))[：:\\s]+([^(\\n,]+)/i.exec(al);
+          if (m && m[1]) displayName = m[1].trim();
+        }
+        if (!avatarUrl) {
+          const gImg = gBtn.querySelector('img');
+          if (gImg && (gImg.currentSrc || gImg.src) && /^https?:|^data:image\\//i.test(gImg.currentSrc || gImg.src)) {
+            avatarUrl = gImg.currentSrc || gImg.src;
+          } else {
+            const bgEl = gBtn.matches('[style*="url"]') ? gBtn : gBtn.querySelector('[style*="url"], div, span');
+            const bgU = cleanBgUrl(gBtn) || cleanBgUrl(bgEl);
+            if (bgU) avatarUrl = bgU;
+          }
+        }
+      }
+      // 1.5 Google 头像强兜底：直接匹配页面任意 googleusercontent.com 头像图（不局限于特定组件名）
+      if (!avatarUrl) {
+        const gImg = Array.from(document.querySelectorAll('img')).find((i) => {
+          const r = i.getBoundingClientRect();
+          const s = i.currentSrc || i.src || '';
+          return r.width >= 18 && r.width <= 120 && /googleusercontent\\.com|lh\\d+\\.google/i.test(s);
+        });
+        if (gImg) avatarUrl = gImg.currentSrc || gImg.src || '';
       }
       // 2. 通用平台（Muse AI / Dola / Vidu）：找页面角落、设置面板或账户区域的用户头像与昵称
       if (!avatarUrl) {
@@ -156,12 +203,12 @@ async function extractWindowProfile(win, platform = '') {
           const st = getComputedStyle(i);
           const isRound = parseFloat(st.borderRadius) >= 12 || (st.borderRadius || '').includes('%');
           const alt = ((i.alt || '') + ' ' + (i.className || '') + ' ' + ((i.parentElement && (i.parentElement.getAttribute('aria-label') || i.parentElement.getAttribute('data-testid'))) || '')).toLowerCase();
-          return r.width >= 20 && r.width <= 84 && Math.abs(r.width - r.height) <= 12
-            && /^https?:|^data:image/i.test(s)
+          return r.width >= 20 && r.width <= 96 && Math.abs(r.width - r.height) <= 14
+            && /^https?:|^data:image\\//i.test(s)
             && !/logo|brand|favicon|emoji|sticker/i.test(s + ' ' + alt)
             && (/googleusercontent|avatar|profile|user|account|photo|gravatar/i.test(s) || /avatar|profile|account|user|帳戶|账号|頭像|头像/i.test(alt) || isRound);
         });
-        const best = imgs.find((i) => /googleusercontent|lh3\.|avatar|profile/i.test(i.src || '')) || imgs[0];
+        const best = imgs.find((i) => /googleusercontent|lh\\d+\\.|avatar|profile/i.test(i.currentSrc || i.src || '')) || imgs[0];
         if (best) {
           avatarUrl = best.currentSrc || best.src || '';
           if (!displayName) {
@@ -172,30 +219,62 @@ async function extractWindowProfile(win, platform = '') {
           }
         }
       }
+      // 3. CSS background-image 圆形头像兜底
+      if (!avatarUrl) {
+        const bgCand = Array.from(document.querySelectorAll('div, span, a, button')).find((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width < 20 || r.width > 96 || Math.abs(r.width - r.height) > 12) return false;
+          const st = getComputedStyle(el);
+          const isRound = parseFloat(st.borderRadius) >= 12 || (st.borderRadius || '').includes('%');
+          if (!isRound) return false;
+          const u = cleanBgUrl(el);
+          return Boolean(u && !/logo|favicon|emoji/i.test(u));
+        });
+        if (bgCand) avatarUrl = cleanBgUrl(bgCand);
+      }
       return { displayName: displayName.slice(0, 36), avatarUrl };
     })()`, true).catch(() => ({ displayName: '', avatarUrl: '' }));
 
+    const mergedName = String((raw && raw.displayName) || (hintProfile && hintProfile.displayName) || '').trim();
+    const u = String((raw && raw.avatarUrl) || (hintProfile && hintProfile.avatarUrl) || '').trim();
     let avatar = '';
-    const u = String(raw && raw.avatarUrl ? raw.avatarUrl : '').trim();
-    if (u.startsWith('data:image/') && u.length <= 90000) {
-      avatar = u;
+    if (/^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i.test(u)) {
+      const b64 = u.slice(u.indexOf(',') + 1);
+      const mime = u.slice(5, u.indexOf(';'));
+      avatar = compressAvatarBuffer(Buffer.from(b64, 'base64'), mime) || (u.length <= 60000 ? u : '');
     } else if (/^https?:\/\//i.test(u)) {
-      try {
-        const r = await win.webContents.session.fetch(u);
-        if (r.ok) {
-          const ct = String(r.headers.get('content-type') || '').toLowerCase();
-          if (/^image\/(?:png|jpe?g|webp|gif|avif)/i.test(ct)) {
-            const buf = Buffer.from(await r.arrayBuffer());
-            if (buf.length > 100 && buf.length <= 80000) {
-              avatar = `data:${ct.split(';')[0]};base64,${buf.toString('base64')}`;
-            }
-          }
-        }
-      } catch { /* ignore avatar fetch errors */ }
+      const tryFetch = async (fn) => {
+        const r = await fn(u);
+        if (!r || !r.ok) return '';
+        const ct = String((r.headers && r.headers.get ? r.headers.get('content-type') : '') || '').toLowerCase();
+        if (!/^image\/(?:png|jpe?g|webp|gif|avif)/i.test(ct)) return '';
+        const buf = Buffer.from(await r.arrayBuffer());
+        return compressAvatarBuffer(buf, ct);
+      };
+      avatar = await tryFetch((url) => win.webContents.session.fetch(url)).catch(() => '');
+      if (!avatar) avatar = await tryFetch((url) => appFetch(url)).catch(() => '');
     }
-    return { displayName: String(raw && raw.displayName ? raw.displayName : '').trim(), avatar };
+    return { displayName: mergedName, avatar };
   } catch {
     return { displayName: '', avatar: '' };
+  }
+}
+
+/** 把抓到的昵称与头像落盘，并自动同步给同邮箱的 Google Flow / Google Vids 兄弟号 */
+function applyAccountProfile(acc, prof) {
+  if (!acc || !prof || (!prof.displayName && !prof.avatar)) return;
+  const patch = {};
+  if (prof.displayName && !acc.displayName) patch.displayName = prof.displayName;
+  if (prof.avatar) patch.avatar = prof.avatar;
+  if (Object.keys(patch).length) engine.updateAccount(acc.id, patch);
+  if (['flow', 'vids'].includes(acc.platform) && acc.email) {
+    const sib = engine.state.accounts.find((x) => x.id !== acc.id && ['flow', 'vids'].includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
+    if (sib) {
+      const sibPatch = {};
+      if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
+      if (prof.avatar) sibPatch.avatar = prof.avatar;
+      if (Object.keys(sibPatch).length) engine.updateAccount(sib.id, sibPatch);
+    }
   }
 }
 
@@ -356,7 +435,9 @@ async function refreshAccountQuota(id) {
   const win = await openAccountWindow(acc, { show: false });
   try {
     const q = await ad.readQuota(win);
-    const prof = (!acc.avatar || !acc.displayName) ? await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
+    const hintProfile = q && q._profile ? q._profile : null;
+    if (q && q._profile) delete q._profile;
+    const prof = (!acc.avatar || !acc.displayName || hintProfile) ? await extractWindowProfile(win, acc.platform, hintProfile).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
     const inQuotaLock = acc.quotaExhaustedUntil && acc.quotaExhaustedUntil > Date.now();
     // 若该号刚在实际生成时触发了平台周/日视频上限，测额度面板时绝不盲目覆盖复活，防止反复空跑！
     const patch = {
@@ -366,9 +447,8 @@ async function refreshAccountQuota(id) {
       credits: inQuotaLock ? 0 : q.credits,
       quota: { ...q, error: inQuotaLock ? '已触发平台生成上限（休眠避坑中，可点「解除冷却」强行恢复）' : null },
     };
-    if (prof.displayName && !acc.displayName) patch.displayName = prof.displayName;
-    if (prof.avatar && !acc.avatar) patch.avatar = prof.avatar;
     engine.updateAccount(id, patch);
+    applyAccountProfile(engine.state.accounts.find((x) => x.id === id) || acc, prof);
     activityLog && activityLog.add('info', 'account', `测完额度：[${byId(acc.platform)?.name || acc.platform}] ${acc.email} 当前剩余 ${inQuotaLock ? '0（触发上限休眠中）' : q.credits}`);
     return { ok: true, quota: q };
   } catch (e) {
@@ -378,6 +458,9 @@ async function refreshAccountQuota(id) {
       activityLog && activityLog.error('account', `账号 ${acc.email} 检查额度失败`, 'LOGIN_EXPIRED');
       return { ok: false, error: '登录态失效，请重新登录' };
     }
+    // 即使额度读取偶发失败，只要页面未掉登录，也顺手把真实头像和昵称抓回并同步给同邮箱兄弟号
+    const prof = await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' }));
+    applyAccountProfile(acc, prof);
     engine.updateAccount(id, { quota: { ...(acc.quota || {}), error: msg, checkedAt: Date.now() } });
     activityLog && activityLog.error('account', `账号 ${acc.email} 检查额度失败`, msg);
     return { ok: false, error: msg };

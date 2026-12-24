@@ -283,29 +283,66 @@ async function checkSession(win) {
   return { loggedIn: st === 'ready' };
 }
 
-/** 读取 Google Flow 账户剩余点数（首页与项目页右上角均有 flow-header-user-icon，无需强等进子项目！） */
+/** 读取 Google Flow 账户剩余点数（多选择器兼容首页/项目页右上角 Google 账户头像按钮，并支持文本语义兜底读取点数） */
 async function readQuota(win) {
   const page = new MuseWebPage(win.webContents);
   if (!/flow\.google\.com|labs\.google/i.test(page.url())) {
     await page.load(FLOW_HOME, 45000);
   }
-  const waitEnd = Date.now() + 28000;
+  const waitEnd = Date.now() + 30000;
   let pt = null;
+  let retriedHome = false;
   while (Date.now() < waitEnd) {
     if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(page.url())) throw new Error('LOGIN_EXPIRED');
     await dismissWalkthrough(page);
     const probe = await page.eval(`(() => {
-      const b = document.querySelector(${JSON.stringify(SEL.userBtn)})
-        || document.querySelector('button[aria-label*="Google 帳戶"], button[aria-label*="Google 账号"], button[aria-label*="Google Account" i]');
-      if (b) {
-        const r = b.getBoundingClientRect();
-        if (r.width > 0) return { ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      const pick = (el) => {
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        if (r.width >= 16 && r.height >= 16) {
+          return { ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        }
+        return null;
+      };
+      // 1. 首选 Flow 原生头部用户图标组件及其内部任意可点击元素
+      const directList = [
+        document.querySelector(${JSON.stringify(SEL.userBtn)}),
+        document.querySelector('flow-header-user-icon button, flow-header-user-icon [role="button"], flow-header-user-icon img, flow-header-user-icon'),
+        document.querySelector('button[aria-label*="Google 帳戶"], button[aria-label*="Google 账号"], button[aria-label*="Google Account" i]'),
+        document.querySelector('a[aria-label*="Google 帳戶"], a[aria-label*="Google 账号"], a[aria-label*="Google Account" i]'),
+        document.querySelector('[role="button"][aria-label*="Google 帳戶"], [role="button"][aria-label*="Google 账号"], [role="button"][aria-label*="Google Account" i]'),
+      ];
+      for (const el of directList) {
+        const hit = pick(el);
+        if (hit) return hit;
       }
+      // 2. 兜底：右上角区域内的 Google 头像图片（lh3.googleusercontent.com）或账户按钮
+      const topRightImgs = Array.from(document.querySelectorAll('img')).filter((img) => {
+        const r = img.getBoundingClientRect();
+        const src = String(img.currentSrc || img.src || '');
+        return r.width >= 20 && r.width <= 72 && r.top >= 0 && r.top < 140 && r.right > window.innerWidth - 260
+          && (/googleusercontent\.com|lh\d+\./i.test(src) || /google|account|帳戶|账号|頭像|头像/i.test((img.alt || '') + ' ' + ((img.closest('button,a,[role="button"]') && img.closest('button,a,[role="button"]').getAttribute('aria-label')) || '')));
+      });
+      if (topRightImgs.length) {
+        const target = topRightImgs[0].closest('button, a, [role="button"]') || topRightImgs[0];
+        const hit = pick(target);
+        if (hit) return hit;
+      }
+      // 3. 检测是否退回到登录页或未登录引导页
       const loginForm = document.querySelector('input[type="email"], input[type="password"], input#identifierId');
-      return { ok: false, login: !!loginForm };
+      const signInBtn = Array.from(document.querySelectorAll('a, button')).find((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 20 && /^(?:sign in|登入|登录)$/i.test((b.innerText || '').trim());
+      });
+      return { ok: false, login: !!loginForm || !!signInBtn };
     })()`).catch(() => ({ ok: false, login: false }));
     if (probe.login) throw new Error('LOGIN_EXPIRED');
     if (probe.ok) { pt = probe; break; }
+    // 若加载 12 秒仍未出现右上角图标，重新加载一次 Flow 首页防止卡在空路由/旧卡片状态
+    if (!retriedHome && waitEnd - Date.now() < 18000) {
+      retriedHome = true;
+      await page.load(FLOW_HOME, 25000).catch(() => {});
+    }
     await sleep(700);
   }
   if (!pt) throw new Error('Google Flow 页面加载超时（未找到右上角账户图标）');
@@ -313,19 +350,40 @@ async function readQuota(win) {
   try {
     await page.clickAt(pt.x, pt.y);
 
-    const end = Date.now() + 8000;
+    const end = Date.now() + 9000;
     while (Date.now() < end) {
       await sleep(350);
       const raw = await page.eval(`(() => {
         const c = document.querySelector(${JSON.stringify(SEL.creditsCount)});
-        if (!c) return null;
-        const r = document.querySelector(${JSON.stringify(SEL.refreshLabel)});
-        const t = document.querySelector(${JSON.stringify(SEL.tierBadge)});
-        return {
-          countText: (c.innerText || '').trim(),
-          resetText: r ? (r.innerText || '').trim() : '',
-          tierText: t ? (t.innerText || '').trim() : '',
-        };
+        if (c && (c.innerText || '').trim()) {
+          const r = document.querySelector(${JSON.stringify(SEL.refreshLabel)});
+          const t = document.querySelector(${JSON.stringify(SEL.tierBadge)});
+          return {
+            countText: (c.innerText || '').trim(),
+            resetText: r ? (r.innerText || '').trim() : '',
+            tierText: t ? (t.innerText || '').trim() : '',
+          };
+        }
+        // 兜底：从任意打开的账户浮层面板文本中正则解析点数与重置时间
+        const panels = Array.from(document.querySelectorAll('flow-account-panel, .cdk-overlay-pane, [role="dialog"], [role="menu"]')).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 120 && r.height > 80;
+        });
+        for (const p of panels) {
+          const txt = (p.innerText || '').trim();
+          const cm = /(\d+(?:,\d{3})*)\s*(?:點|点|credits?|Google\s*Flow\s*(?:點數|点数|credits?))/i.exec(txt)
+            || /(?:剩餘|剩余|remaining|credits?)[：:\s]*(\d+(?:,\d{3})*)/i.exec(txt);
+          if (cm) {
+            const rm = /(?:重設時間|重置时间|resets?\s*(?:at|on)?)[：:\s]*([^\n]+)/i.exec(txt);
+            const tm = /\b(ULTRA|PRO|PLUS|FREE)\b/i.exec(txt);
+            return {
+              countText: cm[1],
+              resetText: rm ? rm[1].trim() : '',
+              tierText: tm ? tm[1].toUpperCase() : '',
+            };
+          }
+        }
+        return null;
       })()`).catch(() => null);
       if (raw && raw.countText) {
         const parsed = parseFlowCreditsText(raw.countText, raw.resetText, raw.tierText);

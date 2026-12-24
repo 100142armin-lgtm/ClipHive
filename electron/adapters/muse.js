@@ -259,7 +259,28 @@ async function readQuota(win) {
           return d ? (d.innerText || '') : '';
         })()`).catch(() => '');
         const parsed2 = parseQuotaText(txt2);
-        return parsed2.usedPercent !== null ? parsed2 : parsed;
+        const finalQ = parsed2.usedPercent !== null ? parsed2 : parsed;
+        // 趁设置弹窗开着，顺手提取 Muse 账号真实头像与昵称（关闭弹窗后再抓容易漏掉）
+        const prof = await page.eval(`(() => {
+          let displayName = '';
+          let avatarUrl = '';
+          const visible = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+          const dlg = Array.from(document.querySelectorAll(${JSON.stringify(SEL.dialog)})).find(visible) || document.body;
+          const imgs = Array.from(dlg.querySelectorAll('img')).filter((i) => {
+            const r = i.getBoundingClientRect();
+            const s = i.currentSrc || i.src || '';
+            return r.width >= 20 && r.width <= 120 && Math.abs(r.width - r.height) <= 14 && /^https?:|^data:image/i.test(s) && !/logo|favicon|emoji/i.test(s + ' ' + (i.alt || ''));
+          });
+          if (imgs.length) avatarUrl = imgs[0].currentSrc || imgs[0].src || '';
+          const lines = (dlg.innerText || '').split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
+          const emailIdx = lines.findIndex((l) => /@/.test(l));
+          if (emailIdx > 0 && lines[emailIdx - 1].length >= 2 && lines[emailIdx - 1].length <= 32 && !/设置|setting|account|账号|账户|使用情况|usage|profile/i.test(lines[emailIdx - 1])) {
+            displayName = lines[emailIdx - 1];
+          }
+          return { displayName, avatarUrl };
+        })()`).catch(() => null);
+        if (prof && (prof.displayName || prof.avatarUrl)) finalQ._profile = prof;
+        return finalQ;
       }
       await sleep(300);
     }

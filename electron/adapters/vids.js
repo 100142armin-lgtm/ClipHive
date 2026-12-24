@@ -194,7 +194,44 @@ async function checkSession(win) {
   return { loggedIn: st === 'ready' };
 }
 
-/** 读取 Google Vids 真实剩余秒数额度（打开生成设定弹窗读取 QuotaInfoIconButton） */
+/** 查找 Google Vids 右侧 AI 面板的「生成设定」按钮（兼容混淆类名变动与多语言语义兜底） */
+async function findSettingsButton(page, waitMs = 8000) {
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    const res = await page.eval(`(() => {
+      // 1. 顺手检测页面上是否已直接露出剩余秒数提示（无需额外点击弹窗即可读出）
+      const qb = document.querySelector(${JSON.stringify(SEL.quotaBtn)});
+      if (qb) {
+        const al = (qb.getAttribute('aria-label') || qb.getAttribute('data-tooltip') || qb.innerText || '').trim();
+        if (/(?:還剩|还剩|剩余|剩餘|seconds?|secs?|left|remaining)/i.test(al)) return { directLabel: al };
+      }
+      const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document.body;
+      // 2. 精确类名匹配
+      const exact = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
+      if (exact) {
+        const r = exact.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+      // 3. 语义兜底：按 aria-label / data-tooltip / 按钮文本匹配「生成設定 / 生成设置 / Generation settings」
+      const btns = Array.from(panel.querySelectorAll('button, [role="button"]')).filter((b) => {
+        const r = b.getBoundingClientRect();
+        if (r.width <= 12 || r.height <= 12) return false;
+        const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')).replace(/\s+/g, ' ').trim();
+        return /生成設定|生成设置|generation\s*settings|video\s*settings|影片設定|视频设置/i.test(label);
+      });
+      if (btns.length) {
+        const r = btns[0].getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+      return null;
+    })()`).catch(() => null);
+    if (res) return res;
+    await sleep(450);
+  }
+  return null;
+}
+
+/** 读取 Google Vids 真实剩余秒数额度（耐心等待侧栏加载 + 语义兜底点击生成设定弹窗） */
 async function readQuota(win) {
   const page = new MuseWebPage(win.webContents);
   if (!/docs\.google\.com\/videos\//i.test(page.url())) {
@@ -208,16 +245,17 @@ async function readQuota(win) {
   if (!opened) throw new Error('未能打开 Google Vids 右侧 AI 短片面板');
 
   try {
-    const pt = await page.eval(`(() => {
-      const b = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
-      if (!b) return null;
-      const r = b.getBoundingClientRect();
-      return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
-    })()`);
-    if (!pt) throw new Error('未找到 Google Vids 生成设置按钮');
-    await page.clickAt(pt.x, pt.y);
+    const hit = await findSettingsButton(page, 9000);
+    if (!hit) throw new Error('未找到 Google Vids 生成设置按钮');
+    if (hit.directLabel) {
+      const direct = parseVidsQuotaLabel(hit.directLabel);
+      if (direct.remainingSec !== null) return direct;
+    }
+    if (hit.x !== undefined) {
+      await page.clickAt(hit.x, hit.y);
+    }
 
-    const deadline = Date.now() + 8000;
+    const deadline = Date.now() + 9000;
     while (Date.now() < deadline) {
       await sleep(350);
       const label = await page.eval(`(() => {
@@ -226,11 +264,24 @@ async function readQuota(win) {
           const al = qb.getAttribute('aria-label') || qb.getAttribute('data-tooltip') || qb.innerText || '';
           if (al.trim()) return al.trim();
         }
-        const dlg = document.querySelector(${JSON.stringify(SEL.settingsDialog)}) || document.querySelector('[role="dialog"][aria-label*="設定"], [role="dialog"][aria-label*="设置"], [role="dialog"][aria-label*="setting" i]');
-        if (!dlg) return '';
-        const txt = dlg.innerText || '';
-        const m = /(?:還剩|还剩|剩余)\s*\d+\s*秒|\d+\s*(?:seconds?|s)\s*(?:left|remaining)/i.exec(txt);
-        return m ? m[0] : '';
+        const roots = [
+          document.querySelector(${JSON.stringify(SEL.settingsDialog)}),
+          ...Array.from(document.querySelectorAll('[role="dialog"], [role="menu"], [role="listbox"]')),
+          document.querySelector(${JSON.stringify(SEL.sidePanel)}),
+        ].filter(Boolean);
+        for (const root of roots) {
+          // 优先检查带剩余秒数 aria-label / data-tooltip 的节点
+          const tipNode = Array.from(root.querySelectorAll('[aria-label], [data-tooltip]')).find((n) =>
+            /(?:還剩|还剩|剩余|剩餘)\s*\d+\s*秒|\d+\s*(?:seconds?|secs?|s)\s*(?:left|remaining)/i.test((n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('data-tooltip') || ''))
+          );
+          if (tipNode) {
+            return (tipNode.getAttribute('aria-label') || tipNode.getAttribute('data-tooltip') || '').trim();
+          }
+          const txt = root.innerText || '';
+          const m = /(?:還剩|还剩|剩余|剩餘)\s*\d+\s*秒|\d+\s*(?:seconds?|secs?|s)\s*(?:left|remaining)/i.exec(txt);
+          if (m) return m[0];
+        }
+        return '';
       })()`).catch(() => '');
       if (label) {
         const parsed = parseVidsQuotaLabel(label);
@@ -262,13 +313,8 @@ async function selectModeTab(page, wantAnimate) {
 
 /** 在生成设置中选择画幅比例（9:16 直式 vs 16:9 横式）并确保数量为 ×1（省额度） */
 async function configureGenerationSettings(page, aspectRatio = '9:16', durationSec = 8) {
-  const pt = await page.eval(`(() => {
-    const b = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
-    if (!b) return null;
-    const r = b.getBoundingClientRect();
-    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
-  })()`);
-  if (!pt) return;
+  const pt = await findSettingsButton(page, 4000);
+  if (!pt || pt.x === undefined) return;
   await page.clickAt(pt.x, pt.y);
   await sleep(500);
 
