@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import type { AppState } from '../types';
 
 type ReverseShot = { time: string; cn: string; en: string };
@@ -19,6 +19,15 @@ type HistoryItem = {
 };
 
 const STORAGE_KEY = 'cliphive_reverse_prompt_history_v1';
+const SPLIT_STORAGE_KEY = 'cliphive_reverse_prompt_left_pct_v1';
+
+function loadSplitPct(): number {
+  try {
+    const n = Number(localStorage.getItem(SPLIT_STORAGE_KEY));
+    if (Number.isFinite(n) && n >= 24 && n <= 62) return n;
+  } catch { /* ignore */ }
+  return 38;
+}
 
 function loadHistory(): HistoryItem[] {
   try {
@@ -61,6 +70,41 @@ export default function ReversePrompt({
   const [qcCriteria, setQcCriteria] = useState('');
   const [usedModel, setUsedModel] = useState('');
   const [history, setHistory] = useState<HistoryItem[]>(() => loadHistory());
+  const [leftPct, setLeftPct] = useState<number>(() => loadSplitPct());
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const [expandedField, setExpandedField] = useState<'cn' | 'en' | 'qc' | null>(null);
+  const splitRef = useRef<HTMLDivElement | null>(null);
+
+  const startSplitDrag = (e: ReactMouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const wrap = splitRef.current;
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    setDraggingSplit(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      if (rect.width <= 0) return;
+      const pct = Math.max(24, Math.min(62, Math.round(((ev.clientX - rect.left) / rect.width) * 100)));
+      setLeftPct(pct);
+      try { localStorage.setItem(SPLIT_STORAGE_KEY, String(pct)); } catch { /* ignore */ }
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const resetSplit = () => {
+    setLeftPct(38);
+    try { localStorage.setItem(SPLIT_STORAGE_KEY, '38'); } catch { /* ignore */ }
+  };
 
   const hasKey = !!s.settings.llm?.hasKey;
   const fileUrl = (p: string) => 'file:///' + p.replace(/\\/g, '/');
@@ -180,8 +224,13 @@ export default function ReversePrompt({
   return (
     <>
       <div className="page-head">
-        <h2>✨ 爆款反推提词工作室 <span className="muted">（逐镜还原 90%+ 提示词 · 改完一键发给队长成片）</span></h2>
+        <h2>✨ 爆款反推提词工作室 <span className="muted">（逐镜还原 90%+ 提示词 · 中间竖线可左右拖宽窄）</span></h2>
         <div className="row" style={{ gap: '.45rem' }}>
+          {leftCollapsed && (
+            <button className="btn ghost sm" onClick={() => setLeftCollapsed(false)}>
+              ▶ 展开左侧导入栏
+            </button>
+          )}
           {engineInfo?.installed ? (
             <span className="tag t-approved" title="已支持直贴 Facebook / TikTok / YouTube / Instagram / B站 / Google 云盘链接">
               ● 社媒链接直抓引擎已就绪
@@ -203,16 +252,30 @@ export default function ReversePrompt({
         </div>
       )}
 
-      <div className="settings-grid" style={{ alignItems: 'start' }}>
+      <div
+        ref={splitRef}
+        className={`rp-split ${leftCollapsed ? 'collapsed' : ''}`}
+        style={leftCollapsed ? undefined : { gridTemplateColumns: `minmax(270px, ${leftPct}%) 14px minmax(360px, 1fr)` }}
+      >
         {/* 左侧：爆款素材接入舱 */}
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '.7rem' }}>
+        {!leftCollapsed && (
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '.7rem', minWidth: 0 }}>
           <div className="card-head">
-            <h3>1. 导入爆款参考（链接直抓 或 本地文件）</h3>
-            {picked && (
-              <span className="tag t-running">
-                {picked.mediaType === 'video' ? '🎬 视频' : '🖼️ 图片'} · {picked.name}
-              </span>
-            )}
+            <h3>1. 导入爆款参考</h3>
+            <div className="row" style={{ gap: '.35rem' }}>
+              {picked && (
+                <span className="tag t-running">
+                  {picked.mediaType === 'video' ? '🎬 视频' : '🖼️ 图片'} · {picked.name}
+                </span>
+              )}
+              <button
+                className="btn ghost sm"
+                title="收起左侧导入栏，让右侧提示词编辑框铺满全屏宽度"
+                onClick={() => setLeftCollapsed(true)}
+              >
+                ◀ 收起
+              </button>
+            </div>
           </div>
 
           <div>
@@ -306,9 +369,22 @@ export default function ReversePrompt({
             </div>
           )}
         </div>
+        )}
+
+        {/* 中间可拖动分隔条（左右拉宽窄，双击复位） */}
+        {!leftCollapsed && (
+          <div
+            className={`rp-splitter ${draggingSplit ? 'dragging' : ''}`}
+            title="按住左右拖动调整两栏宽窄（双击恢复默认比例）"
+            onMouseDown={startSplitDrag}
+            onDoubleClick={resetSplit}
+          >
+            <span />
+          </div>
+        )}
 
         {/* 右侧：专业导演提词编辑台 */}
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '.6rem' }}>
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '.72rem', minWidth: 0 }}>
           <div className="card-head">
             <h3>2. 导演级反推提示词（自由修改 → 一键发队长）</h3>
             <div className="row" style={{ gap: '.35rem' }}>
@@ -356,18 +432,57 @@ export default function ReversePrompt({
               )}
 
               <div>
-                <label style={{ marginTop: '.15rem' }}>🇨🇳 中文反推提示词（可直接修改主角、场景、台词）</label>
-                <textarea style={{ minHeight: '6rem', fontSize: '.86rem' }} value={cnPrompt} onChange={(e) => setCnPrompt(e.target.value)} />
+                <div className="rp-editor-head">
+                  <label style={{ margin: 0 }}>🇨🇳 中文反推提示词（可直接修改主角、场景、台词 · 右下角可自由拖高）</label>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => setExpandedField(expandedField === 'cn' ? null : 'cn')}
+                  >
+                    {expandedField === 'cn' ? '🗕 收起' : '⛶ 展开全览'}
+                  </button>
+                </div>
+                <textarea
+                  className="rp-textarea"
+                  style={{ minHeight: expandedField === 'cn' ? '24rem' : '11rem', fontSize: '.9rem', lineHeight: 1.68 }}
+                  value={cnPrompt}
+                  onChange={(e) => setCnPrompt(e.target.value)}
+                />
               </div>
 
               <div>
-                <label style={{ marginTop: '.15rem' }}>🎬 英文高还原提示词（直接喂给 Flow / Muse / Vids）</label>
-                <textarea style={{ minHeight: '7.5rem', fontSize: '.82rem', fontFamily: 'Consolas, monospace' }} value={enPrompt} onChange={(e) => setEnPrompt(e.target.value)} />
+                <div className="rp-editor-head">
+                  <label style={{ margin: 0 }}>🎬 英文高还原提示词（直接喂给 Flow / Muse / Vids · 右下角可自由拖高）</label>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => setExpandedField(expandedField === 'en' ? null : 'en')}
+                  >
+                    {expandedField === 'en' ? '🗕 收起' : '⛶ 展开全览'}
+                  </button>
+                </div>
+                <textarea
+                  className="rp-textarea"
+                  style={{ minHeight: expandedField === 'en' ? '28rem' : '13rem', fontSize: '.86rem', lineHeight: 1.62, fontFamily: 'Consolas, "Cascadia Mono", monospace' }}
+                  value={enPrompt}
+                  onChange={(e) => setEnPrompt(e.target.value)}
+                />
               </div>
 
               <div>
-                <label style={{ marginTop: '.15rem' }}>🎯 AI 审片验收标准（发给队长后自动传递给质检台）</label>
-                <input value={qcCriteria} onChange={(e) => setQcCriteria(e.target.value)} />
+                <div className="rp-editor-head">
+                  <label style={{ margin: 0 }}>🎯 AI 审片验收标准（发给队长后自动传递给质检台）</label>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => setExpandedField(expandedField === 'qc' ? null : 'qc')}
+                  >
+                    {expandedField === 'qc' ? '🗕 收起' : '⛶ 展开全览'}
+                  </button>
+                </div>
+                <textarea
+                  className="rp-textarea"
+                  style={{ minHeight: expandedField === 'qc' ? '10rem' : '4.6rem', fontSize: '.88rem', lineHeight: 1.58 }}
+                  value={qcCriteria}
+                  onChange={(e) => setQcCriteria(e.target.value)}
+                />
               </div>
 
               <div className="row" style={{ marginTop: '.35rem', gap: '.45rem', flexWrap: 'wrap' }}>

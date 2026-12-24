@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import type { AppState } from '../types';
 
 type LocalFile = { path: string; name: string };
@@ -45,6 +45,7 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
     const [attached, setAttached] = useState<LocalFile[]>([]);
     const [sending, setSending] = useState(false);
     const [err, setErr] = useState('');
+    const [composerHeight, setComposerHeight] = useState<number | null>(null);
     const listRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLTextAreaElement | null>(null);
     const msgsRef = useRef<ChatMsg[]>([]);
@@ -55,6 +56,33 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
     useEffect(() => {
       if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
     }, [msgs.length, sending]);
+    useEffect(() => {
+      const el = inputRef.current;
+      if (!el || composerHeight !== null) return;
+      el.style.height = 'auto';
+      const next = Math.max(46, Math.min(240, el.scrollHeight));
+      el.style.height = `${next}px`;
+    }, [input, composerHeight]);
+
+    const startComposerResize = (e: ReactMouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = inputRef.current ? inputRef.current.getBoundingClientRect().height : (composerHeight || 56);
+      const onMove = (ev: MouseEvent) => {
+        const next = Math.max(46, Math.min(420, Math.round(startH + (startY - ev.clientY))));
+        setComposerHeight(next);
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+      };
+      document.body.style.cursor = 'ns-resize';
+      document.body.style.userSelect = 'none';
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    };
 
     const hasKey = !!s.settings.llm?.hasKey;
 
@@ -257,6 +285,14 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
         {err && <div className="bad-t" style={{ padding: '.4rem .9rem', fontSize: '.82rem' }}>{err}</div>}
 
         <div className="native-chat-composer">
+          <div
+            className="composer-drag-handle"
+            title="上下拖动自由调整打字框高度（双击恢复自动高度）"
+            onMouseDown={startComposerResize}
+            onDoubleClick={() => setComposerHeight(null)}
+          >
+            <span />
+          </div>
           {attached.length > 0 && (
             <div className="row" style={{ gap: '.4rem', marginBottom: '.45rem', flexWrap: 'wrap' }}>
               {attached.map((f) => (
@@ -283,7 +319,16 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
                 }
               }}
               placeholder={sending ? '队长正在回复中，你可以直接接着打下一句…' : '直接告诉队长你的视频需求、贴任务表链接，或点左侧「📎 发本地图」看图派单…（Enter 发送，Shift+Enter 换行）'}
-              style={{ minHeight: '2.5rem', maxHeight: '8rem', flex: 1, padding: '.5rem .75rem', fontSize: '.9rem' }}
+              style={{
+                minHeight: '2.85rem',
+                maxHeight: '28rem',
+                height: composerHeight !== null ? `${composerHeight}px` : undefined,
+                flex: 1,
+                padding: '.55rem .8rem',
+                fontSize: '.92rem',
+                lineHeight: 1.55,
+                resize: 'vertical',
+              }}
             />
             <button className="btn" style={{ height: '2.5rem', whiteSpace: 'nowrap' }} disabled={sending || (!input.trim() && !attached.length)} onClick={() => sendMessage()}>
               {sending ? '⏳' : '发送 ↑'}

@@ -412,7 +412,78 @@ tbody tr:hover { background: var(--surface); }
 .native-msg-meta { display: flex; justify-content: space-between; gap: .8rem; font-size: .72rem; color: var(--muted); margin-bottom: .32rem; font-weight: 600; }
 .native-exec-box { margin-top: .55rem; padding: .55rem .7rem; border-radius: .6rem; background: color-mix(in srgb, var(--ok) 9%, var(--bg)); border: 1px solid color-mix(in srgb, var(--ok) 36%, var(--line)); }
 .native-exec-box.pending { background: color-mix(in srgb, var(--accent) 9%, var(--bg)); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
-.native-chat-composer { padding: .7rem .95rem .8rem; border-top: 1px solid var(--line); background: var(--bg2); }
+.native-chat-composer { position: relative; padding: .5rem .95rem .8rem; border-top: 1px solid var(--line); background: var(--bg2); }
+.composer-drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 12px;
+  margin: -.35rem 0 .32rem;
+  cursor: ns-resize;
+  user-select: none;
+}
+.composer-drag-handle span {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 38%, transparent);
+  transition: background .15s, width .15s;
+}
+.composer-drag-handle:hover span {
+  width: 68px;
+  background: var(--accent);
+}
+
+/* ===== 爆款反推提词工作室：可自由左右拖动分栏与大视野编辑框 ===== */
+.rp-split {
+  display: grid;
+  align-items: start;
+  gap: 0;
+}
+.rp-split.collapsed {
+  grid-template-columns: 1fr;
+}
+.rp-splitter {
+  align-self: stretch;
+  min-height: 22rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  user-select: none;
+}
+.rp-splitter span {
+  width: 4px;
+  height: 76px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 35%, transparent);
+  transition: background .15s, height .15s, width .15s, box-shadow .15s;
+}
+.rp-splitter:hover span,
+.rp-splitter.dragging span {
+  width: 5px;
+  height: 128px;
+  background: linear-gradient(180deg, var(--accent2), var(--accent));
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.rp-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  margin-bottom: .32rem;
+}
+.rp-textarea {
+  width: 100%;
+  resize: vertical;
+  padding: .75rem .9rem;
+  border-radius: .65rem;
+  box-sizing: border-box;
+}
+@media (max-width: 920px) {
+  .rp-split { grid-template-columns: 1fr !important; gap: 1rem; }
+  .rp-splitter { display: none; }
+}
 .prj-mini-bar { padding: .28rem .4rem; border-radius: .45rem; background: var(--surface); border: 1px solid color-mix(in srgb, var(--line) 70%, transparent); }
 
 /* ===== 底部达芬奇导航坞 ===== */
