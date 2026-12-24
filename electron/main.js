@@ -92,7 +92,8 @@ async function dumpWindowDom(win, platformId) {
   }
   const debugDir = path.join(__dirname, '..', 'debug');
   fs.mkdirSync(debugDir, { recursive: true });
-  const outFile = path.join(debugDir, `dom_${platformId}.json`);
+  const safePlat = String(platformId || 'unknown').replace(/[^a-z0-9_-]/gi, '') || 'unknown';
+  const outFile = path.join(debugDir, `dom_${safePlat}.json`);
   let history = [];
   try { history = JSON.parse(fs.readFileSync(outFile, 'utf8')); if (!Array.isArray(history)) history = []; } catch { history = []; }
   history.push({ at: new Date().toISOString(), frameCount: frameDumps.length, frames: frameDumps });
@@ -833,9 +834,19 @@ function setupIpc() {
     return res;
   });
   h('cache:openDir', (sub = '') => {
-    const target = sub === '__cloud__'
-      ? (engine.state.settings.cloudFolder || path.join(engine.dataDir, 'exports'))
-      : (sub ? path.join(engine.dataDir, sub) : engine.dataDir);
+    if (sub === '__cloud__') {
+      const cloudTarget = engine.state.settings.cloudFolder || path.join(engine.dataDir, 'exports');
+      fs.mkdirSync(cloudTarget, { recursive: true });
+      return shell.openPath(cloudTarget);
+    }
+    const ALLOWED_SUBS = new Set(['', 'assets', 'exports', 'imports', 'media', 'logs', 'updates']);
+    const cleanSub = String(sub || '').trim();
+    if (!ALLOWED_SUBS.has(cleanSub)) throw new Error('不允许打开非白名单目录');
+    const rootDir = path.resolve(engine.dataDir);
+    const target = cleanSub ? path.resolve(rootDir, cleanSub) : rootDir;
+    if (target !== rootDir && !target.startsWith(rootDir + path.sep)) {
+      throw new Error('目录路径越界');
+    }
     fs.mkdirSync(target, { recursive: true });
     return shell.openPath(target);
   });
@@ -1503,9 +1514,11 @@ function setupIpc() {
     return r;
   });
   h('update:install', async (filePath = '') => {
-    const target = String(filePath || downloadedUpdateFile || '').trim();
-    if (!target || !fs.existsSync(target)) {
-      throw new Error('找不到已下载的安装包，请先点击「一键下载新版」');
+    const rawTarget = String(filePath || downloadedUpdateFile || '').trim();
+    const updatesRoot = path.resolve(engine.dataDir, 'updates');
+    const target = rawTarget ? path.resolve(rawTarget) : '';
+    if (!target || !target.startsWith(updatesRoot + path.sep) || !/\.(?:exe|dmg|AppImage|deb)$/i.test(target) || !fs.existsSync(target)) {
+      throw new Error('安装包路径校验失败，请先通过「一键下载新版」获取官方安装包');
     }
     const errStr = await shell.openPath(target);
     if (errStr) throw new Error('启动安装程序失败：' + errStr);
@@ -1536,6 +1549,17 @@ if (!gotLock) {
     }
   });
   app.on('web-contents-created', (_e, contents) => {
+    // WebView 挂载安全加固：严禁任何 webview 注入 preload、开启 nodeIntegration 或加载非 http(s) 协议
+    contents.on('will-attach-webview', (event, webPreferences, params) => {
+      delete webPreferences.preload;
+      delete webPreferences.preloadURL;
+      webPreferences.nodeIntegration = false;
+      webPreferences.contextIsolation = true;
+      webPreferences.sandbox = true;
+      if (params && params.src && !/^https?:\/\//i.test(String(params.src))) {
+        event.preventDefault();
+      }
+    });
     if (contents.getType() === 'webview') {
       const ses = contents.session;
       if (ses && engine && engine.state.settings.allowSystemNetwork !== false) {

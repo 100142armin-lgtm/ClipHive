@@ -9,7 +9,7 @@ on:
       tag:
         description: '目标 Release Tag（例如 v1.0.0，留空则读取 package.json 版本）'
         required: false
-        default: 'v1.0.0'
+        default: 'v1.1.0'
       platforms:
         description: '构建平台（mac / both）'
         required: false
@@ -32,7 +32,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -48,25 +48,31 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="v$(node -p "require('./package.json').version")"
+          fi
+          if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Upload macOS DMGs to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "ClipHive 影巢 $TAG" --notes "自动构建发布 $TAG（支持 Windows 与 macOS）"
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "ClipHive 影巢 $RELEASE_TAG" --notes "ClipHive 影巢 $RELEASE_TAG（支持 Windows 与 macOS）"
           fi
-          gh release upload "$TAG" release/*.dmg --clobber
+          gh release upload "$RELEASE_TAG" release/*.dmg --clobber
 
   build-win:
     if: github.event_name == 'push' || inputs.platforms == 'both'
@@ -78,7 +84,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -95,14 +101,20 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           if ("${{ github.event_name }}" -eq "push") {
             $tag = $env:GITHUB_REF_NAME
-          } elseif ("${{ inputs.tag }}" -ne "") {
-            $tag = "${{ inputs.tag }}"
+          } elseif ($env:INPUT_TAG -ne "") {
+            $tag = $env:INPUT_TAG
           } else {
             $ver = node -p "require('./package.json').version"
             $tag = "v$ver"
+          }
+          if ($tag -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$') {
+            Write-Error "Invalid release tag: $tag"
+            exit 1
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
@@ -110,11 +122,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "ClipHive 影巢 $tag" --notes "自动构建发布 $tag（支持 Windows 与 macOS）"
+            gh release create $tag --title "ClipHive 影巢 $tag" --notes "ClipHive 影巢 $tag（支持 Windows 与 macOS）"
           }
           $exes = (Get-ChildItem release\*.exe).FullName
           gh release upload $tag $exes --clobber

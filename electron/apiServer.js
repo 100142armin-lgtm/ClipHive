@@ -1,18 +1,46 @@
 const http = require('http');
+const crypto = require('crypto');
 const { PLATFORMS } = require('./platforms');
 const { handleMcpRpc } = require('./mcpServer');
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB 请求体上限，防止本地内存耗尽 DoS
+
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
 
 /** 本地 HTTP API + 原生 MCP Server（仅监听 127.0.0.1，Bearer Token 或 6 位配对码鉴权） */
 function startApi(engine, port = 8765, fetchFn = fetch) {
   const send = (res, code, obj) => {
-    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(code, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(obj === null ? '' : JSON.stringify(obj));
   };
-  const body = (req) => new Promise((ok) => {
-    let d = '';
-    req.on('data', (c) => (d += c));
-    req.on('end', () => { try { ok(JSON.parse(d || '{}')); } catch { ok({}); } });
+  const body = (req) => new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        req.destroy();
+        return reject(Object.assign(new Error('payload too large'), { statusCode: 413 }));
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      try { resolve(JSON.parse(raw || '{}')); } catch { resolve({}); }
+    });
+    req.on('error', () => resolve({}));
   });
+
+  // 6 位配对码防爆破限速：60 秒内最多允许 10 次失败尝试
+  let pairFailTimes = [];
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -22,17 +50,29 @@ function startApi(engine, port = 8765, fetchFn = fetch) {
       return send(res, 200, { ok: true, app: 'ClipHive', edition: 'Muse', mcp: `http://127.0.0.1:${port}/mcp` });
     }
     if (req.method === 'POST' && url.pathname === '/api/v1/pair') {
-      const b = await body(req);
-      if (String(b.code || '').trim() && String(b.code).trim() === String(engine.state.settings.pairCode || '')) {
+      const now = Date.now();
+      pairFailTimes = pairFailTimes.filter((t) => now - t < 60000);
+      if (pairFailTimes.length >= 10) {
+        return send(res, 429, { error: '尝试次数过多，请 1 分钟后再试' });
+      }
+      let b;
+      try { b = await body(req); } catch (e) { return send(res, e.statusCode || 400, { error: e.message }); }
+      const code = String(b.code || '').trim();
+      const expected = String(engine.state.settings.pairCode || '');
+      if (code && safeEqual(code, expected)) {
+        pairFailTimes = [];
         return send(res, 200, { ok: true, token: engine.state.settings.apiToken, mcpUrl: `http://127.0.0.1:${port}/mcp` });
       }
+      pairFailTimes.push(now);
       return send(res, 403, { error: '配对码不正确' });
     }
 
-    const auth = req.headers.authorization || '';
-    const xKey = req.headers['x-api-key'] || '';
-    const token = engine.state.settings.apiToken;
-    const authed = auth === `Bearer ${token}` || xKey === token || url.searchParams.get('token') === token;
+    const auth = String(req.headers.authorization || '');
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    const xKey = String(req.headers['x-api-key'] || '');
+    const qTok = String(url.searchParams.get('token') || '');
+    const token = String(engine.state.settings.apiToken || '');
+    const authed = safeEqual(bearer, token) || safeEqual(xKey, token) || safeEqual(qTok, token);
     if (!authed) return send(res, 401, { error: 'unauthorized' });
 
     try {

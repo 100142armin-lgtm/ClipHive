@@ -54,6 +54,7 @@ function runYtdlp(binPath, rawUrl, outFile) {
       '--no-warnings',
       '--socket-timeout', '20',
       '-o', outFile,
+      '--',
       rawUrl,
     ];
     execFile(binPath, args, { timeout: 65000 }, (err, _stdout, stderr) => {
