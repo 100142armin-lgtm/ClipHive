@@ -60,7 +60,7 @@ class Engine {
         settings: {
           theme: 'dark',
           fontScale: 'normal',
-          mode: 'demo',
+          mode: 'real',
           llm: null,
           allowSystemNetwork: true,
           autoApprove: false,
@@ -85,8 +85,15 @@ class Engine {
   }
 
   save() {
-    fs.writeFileSync(this.file + '.tmp', JSON.stringify(this.state));
-    fs.renameSync(this.file + '.tmp', this.file);
+    const payload = JSON.stringify(this.state);
+    try {
+      fs.writeFileSync(this.file + '.tmp', payload);
+      fs.renameSync(this.file + '.tmp', this.file);
+    } catch {
+      // Windows 杀毒软件瞬时占用目标文件时 renameSync 可能抛 EPERM，直接回退覆盖写入防崩溃
+      fs.writeFileSync(this.file, payload);
+      try { if (fs.existsSync(this.file + '.tmp')) fs.unlinkSync(this.file + '.tmp'); } catch { /* ignore */ }
+    }
     this.onChange(this.snapshot());
   }
 

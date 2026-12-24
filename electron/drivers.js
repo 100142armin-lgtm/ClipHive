@@ -1,8 +1,11 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const ffmpegMgr = require('./ffmpegManager');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const resolveFfmpeg = (bin) => (bin && bin !== 'ffmpeg' ? bin : ffmpegMgr.getFfmpegBin());
+const resolveFfprobe = (bin) => (bin && bin !== 'ffprobe' ? bin : ffmpegMgr.getFfprobeBin());
 
 /** 演示驱动：不连任何网站，模拟耗时、偶发失败，用于跑通整条队列与质检流程 */
 const demoDriver = {
@@ -33,16 +36,31 @@ const demoDriver = {
   },
 };
 
-/** 探测单个视频片段的流参数（分辨率、编码、时长、是否含音轨） */
-function probeClipMeta(file, ffprobeBin = 'ffprobe') {
+/** 用 ffmpeg -i 解析视频元数据（无独立 ffprobe 时的兜底方案） */
+function probeClipViaFfmpeg(file, ffmpegBin) {
   return new Promise((resolve) => {
     try {
-      const p = spawn(ffprobeBin, ['-v', 'error', '-show_entries', 'stream=width,height,codec_type,codec_name:format=duration', '-of', 'json', file]);
+      const p = spawn(resolveFfmpeg(ffmpegBin), ['-hide_banner', '-i', file], { windowsHide: true });
+      let err = '';
+      p.stderr.on('data', (c) => { if (err.length < 16000) err += c; });
+      p.on('error', () => resolve(null));
+      p.on('close', () => resolve(ffmpegMgr.parseFfmpegProbeStderr(err)));
+    } catch { resolve(null); }
+  });
+}
+
+/** 探测单个视频片段的流参数（分辨率、编码、时长、是否含音轨） */
+function probeClipMeta(file, ffprobeBin = 'ffprobe', ffmpegBin = 'ffmpeg') {
+  const probeExe = resolveFfprobe(ffprobeBin);
+  if (!probeExe) return probeClipViaFfmpeg(file, ffmpegBin);
+  return new Promise((resolve) => {
+    try {
+      const p = spawn(probeExe, ['-v', 'error', '-show_entries', 'stream=width,height,codec_type,codec_name:format=duration', '-of', 'json', file], { windowsHide: true });
       let out = '';
       p.stdout.on('data', (c) => (out += c));
-      p.on('error', () => resolve(null));
+      p.on('error', () => probeClipViaFfmpeg(file, ffmpegBin).then(resolve));
       p.on('close', (code) => {
-        if (code !== 0) return resolve(null);
+        if (code !== 0) return probeClipViaFfmpeg(file, ffmpegBin).then(resolve);
         try {
           const j = JSON.parse(out);
           const streams = j.streams || [];
@@ -50,18 +68,25 @@ function probeClipMeta(file, ffprobeBin = 'ffprobe') {
           const a = streams.find((s) => s.codec_type === 'audio');
           const dur = Number(j.format && j.format.duration) || 0;
           resolve(v ? { width: v.width, height: v.height, codec: v.codec_name || '', hasAudio: !!a, duration: dur } : null);
-        } catch { resolve(null); }
+        } catch { probeClipViaFfmpeg(file, ffmpegBin).then(resolve); }
       });
-    } catch { resolve(null); }
+    } catch { probeClipViaFfmpeg(file, ffmpegBin).then(resolve); }
   });
 }
 
 function runFfmpeg(args, ffmpegBin = 'ffmpeg') {
   return new Promise((resolve, reject) => {
-    const p = spawn(ffmpegBin, args);
+    const exe = resolveFfmpeg(ffmpegBin);
+    const p = spawn(exe, args, { windowsHide: true });
     let err = '';
     p.stderr.on('data', (c) => { if (err.length < 2000) err += c; });
-    p.on('error', reject);
+    p.on('error', (e) => {
+      if (e && e.code === 'ENOENT') {
+        reject(new Error('未找到视频处理组件 FFmpeg（请保持联网让软件自动下载内置组件，或安装 FFmpeg 后重试）'));
+      } else {
+        reject(e);
+      }
+    });
     p.on('close', (c) => (c === 0 ? resolve() : reject(new Error(`ffmpeg exit ${c}: ${err.slice(-260)}`))));
   });
 }
@@ -145,7 +170,7 @@ async function ffmpegConcat(files, out, ffmpegBin = 'ffmpeg', ffprobeBin = 'ffpr
 function grabGrayFrame(file, sec, ffmpegBin = 'ffmpeg') {
   return new Promise((resolve) => {
     try {
-      const p = spawn(ffmpegBin, ['-v', 'error', '-ss', String(Math.max(0, sec).toFixed(2)), '-i', file, '-vframes', '1', '-vf', 'scale=64:36,format=gray', '-f', 'rawvideo', 'pipe:1']);
+      const p = spawn(resolveFfmpeg(ffmpegBin), ['-v', 'error', '-ss', String(Math.max(0, sec).toFixed(2)), '-i', file, '-vframes', '1', '-vf', 'scale=64:36,format=gray', '-f', 'rawvideo', 'pipe:1'], { windowsHide: true });
       const chunks = [];
       p.stdout.on('data', (c) => chunks.push(c));
       p.on('error', () => resolve(null));
@@ -258,37 +283,33 @@ async function checkVideoMotion(file, durationSec, { minDiff = 0.8, ffmpegBin = 
 function extractTailFrame(videoFile, outImage, ffmpegBin = 'ffmpeg') {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(path.dirname(outImage), { recursive: true });
-    const p = spawn(ffmpegBin, ['-y', '-sseof', '-0.15', '-i', videoFile, '-vframes', '1', '-q:v', '2', outImage]);
+    const p = spawn(resolveFfmpeg(ffmpegBin), ['-y', '-sseof', '-0.15', '-i', videoFile, '-vframes', '1', '-q:v', '2', outImage], { windowsHide: true });
     p.on('error', reject);
     p.on('close', (c) => (c === 0 && fs.existsSync(outImage) ? resolve(outImage) : reject(new Error('ffmpeg tail frame exit ' + c))));
   });
 }
 
-/** FFprobe 自动技术质检：校验文件大小、视频流宽高与有效时长（损坏/空文件返回 ok:false 自动重试） */
-function autoProbeMedia(file, stage, ffprobeBin = 'ffprobe') {
-  return new Promise((resolve) => {
-    try {
-      const st = fs.statSync(file);
-      if (st.size < (stage === 'video' ? 20000 : 1000)) {
-        return resolve({ ok: false, reason: '文件过小或损坏' });
-      }
-      if (stage !== 'video' || !/\.mp4|\.webm|\.mov$/i.test(file)) return resolve({ ok: true });
-      const p = spawn(ffprobeBin, ['-v', 'error', '-show_entries', 'stream=width,height,codec_type:format=duration', '-of', 'json', file]);
-      let out = '';
-      p.stdout.on('data', (c) => (out += c));
-      p.on('error', () => resolve({ ok: true })); // 无 ffprobe 时按文件大小放行
-      p.on('close', (code) => {
-        if (code !== 0) return resolve({ ok: false, reason: '视频文件无法解码（已损坏）' });
-        try {
-          const j = JSON.parse(out);
-          const v = (j.streams || []).find((s) => s.codec_type === 'video' && s.width > 0 && s.height > 0);
-          const dur = Number(j.format && j.format.duration) || 0;
-          if (!v || dur < 1.5) return resolve({ ok: false, reason: `视频流异常或时长过短(${dur.toFixed(1)}s)` });
-          resolve({ ok: true, duration: dur, width: v.width, height: v.height });
-        } catch { resolve({ ok: true }); }
-      });
-    } catch { resolve({ ok: false, reason: '文件不存在' }); }
-  });
+/** FFprobe / FFmpeg 自动技术质检：校验文件大小、视频流宽高与有效时长（损坏/空文件返回 ok:false 自动重试） */
+async function autoProbeMedia(file, stage, ffprobeBin = 'ffprobe', ffmpegBin = 'ffmpeg') {
+  try {
+    const st = fs.statSync(file);
+    if (st.size < (stage === 'video' ? 20000 : 1000)) {
+      return { ok: false, reason: '文件过小或损坏' };
+    }
+    if (stage !== 'video' || !/\.mp4|\.webm|\.mov$/i.test(file)) return { ok: true };
+    const meta = await probeClipMeta(file, ffprobeBin, ffmpegBin);
+    if (!meta) {
+      // 无 ffprobe 且无 ffmpeg 时按文件大小放行；若本机确有可用工具却完全解不出视频流则判定损坏
+      const hasTool = Boolean(resolveFfprobe(ffprobeBin) || ffmpegMgr.findFfmpeg().path);
+      return hasTool ? { ok: false, reason: '视频文件无法解码（已损坏）' } : { ok: true };
+    }
+    if (!meta.width || !meta.height || meta.duration < 1.5) {
+      return { ok: false, reason: `视频流异常或时长过短(${(meta.duration || 0).toFixed(1)}s)` };
+    }
+    return { ok: true, duration: meta.duration, width: meta.width, height: meta.height };
+  } catch {
+    return { ok: false, reason: '文件不存在' };
+  }
 }
 
 /** 失败时采集页面按钮与正文摘要快照（参考火狐多账户管理排错设计），方便 1 分钟定位平台改版或报错 */
@@ -318,7 +339,7 @@ async function capturePageSnapshot(win) {
 }
 
 /** 真实驱动：由 main 进程注入各平台网页适配器（adapters/*.js）。 */
-function makeRealDriver(adapters, openAccountWindow) {
+function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null } = {}) {
   return {
     async generate({ account, project = null, stage, shot, dataDir, aspectRatio = '9:16', showWindow = false, onStep = () => {}, isCancelled = () => false }) {
       const ad = adapters[account.platform];
@@ -389,6 +410,9 @@ function makeRealDriver(adapters, openAccountWindow) {
       const files = project.shots.map((s) => s.versions.filter((v) => v.stage === 'video').pop().file);
       const out = path.join(dataDir, 'exports', `${safeTitle}.mp4`);
       fs.mkdirSync(path.dirname(out), { recursive: true });
+      if (files.length > 1 && ensureFfmpegFn) {
+        await ensureFfmpegFn().catch(() => {});
+      }
       return ffmpegConcat(files, out);
     },
   };

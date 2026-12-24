@@ -16,6 +16,7 @@ const multiLauncher = require('./multiLauncher');
 const commander = require('./commanderProtocol');
 const gdrive = require('./gdriveUpload');
 const socialExtractor = require('./socialExtractor');
+const ffmpegMgr = require('./ffmpegManager');
 const updater = require('./updater');
 const pkg = require('../package.json');
 const { ActivityLog } = require('./activityLog');
@@ -33,8 +34,37 @@ let lastUpdateInfo = null;
 let downloadedUpdateFile = '';
 const accountWins = new Map();
 
-const enc = (s) => (safeStorage.isEncryptionAvailable() ? 'enc:' + safeStorage.encryptString(s).toString('base64') : 'raw:' + Buffer.from(s).toString('base64'));
-const dec = (s) => (!s ? '' : s.startsWith('enc:') ? safeStorage.decryptString(Buffer.from(s.slice(4), 'base64')) : Buffer.from(s.slice(4), 'base64').toString());
+const enc = (s) => {
+  try {
+    return safeStorage.isEncryptionAvailable() ? 'enc:' + safeStorage.encryptString(s).toString('base64') : 'raw:' + Buffer.from(s).toString('base64');
+  } catch {
+    return 'raw:' + Buffer.from(String(s || '')).toString('base64');
+  }
+};
+const dec = (s) => {
+  if (!s) return '';
+  try {
+    return s.startsWith('enc:') ? safeStorage.decryptString(Buffer.from(s.slice(4), 'base64')) : Buffer.from(s.slice(4), 'base64').toString();
+  } catch {
+    return '';
+  }
+};
+
+/** 兼容开发模式与打包后 app.asar.unpacked 的真实磁盘图标路径，避免 Windows 任务栏/标题栏读不到 asar 内的 .ico */
+function resolveAppIconPath() {
+  const candidates = process.platform === 'win32'
+    ? [
+      path.join(__dirname, '..', 'public', 'icon.ico').replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1'),
+      path.join(__dirname, '..', 'public', 'icon.ico'),
+      path.join(__dirname, '..', 'public', 'logo.png').replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1'),
+      path.join(__dirname, '..', 'public', 'logo.png'),
+    ]
+    : [
+      path.join(__dirname, '..', 'public', 'logo.png').replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1'),
+      path.join(__dirname, '..', 'public', 'logo.png'),
+    ];
+  return candidates.find((p) => fs.existsSync(p)) || path.join(__dirname, '..', 'public', 'logo.png');
+}
 
 /** 使用 Electron Chromium 原生网络栈发请求：自动走系统代理（Clash/v2rayN/Surge）并携带真实浏览器指纹，避免 Node fetch 直连被 403 拦截 */
 const appFetch = (url, init = {}) => {
@@ -90,7 +120,7 @@ async function dumpWindowDom(win, platformId) {
       if (d && (d.count > 0 || (d.quotaHints && d.quotaHints.length))) frameDumps.push(d);
     } catch { /* cross-frame or unloaded */ }
   }
-  const debugDir = path.join(__dirname, '..', 'debug');
+  const debugDir = path.join(app.getPath('userData'), 'data', 'debug');
   fs.mkdirSync(debugDir, { recursive: true });
   const safePlat = String(platformId || 'unknown').replace(/[^a-z0-9_-]/gi, '') || 'unknown';
   const outFile = path.join(debugDir, `dom_${safePlat}.json`);
@@ -201,13 +231,10 @@ async function openAccountWindow(acc, { show = true } = {}) {
   } else {
     await ses.setProxy({ mode: 'direct' });
   }
-  const appIconPath = process.platform === 'win32'
-    ? (fs.existsSync(path.join(__dirname, '..', 'public', 'icon.ico')) ? path.join(__dirname, '..', 'public', 'icon.ico') : path.join(__dirname, '..', 'public', 'logo.png'))
-    : path.join(__dirname, '..', 'public', 'logo.png');
   win = new BrowserWindow({
     width: 1120, height: 800, show,
     title: `${plat.name} - ${acc.email}`,
-    icon: appIconPath,
+    icon: resolveAppIconPath(),
     webPreferences: { session: ses, contextIsolation: true, sandbox: true },
   });
   win.setMenuBarVisibility(false);
@@ -300,10 +327,7 @@ async function openAccountWindow(acc, { show = true } = {}) {
 }
 
 function createMainWindow() {
-  const winIconPath = process.platform === 'win32'
-    ? (fs.existsSync(path.join(__dirname, '..', 'public', 'icon.ico')) ? path.join(__dirname, '..', 'public', 'icon.ico') : path.join(__dirname, '..', 'public', 'logo.png'))
-    : path.join(__dirname, '..', 'public', 'logo.png');
-  mainWin = new BrowserWindow({ width: 1360, height: 860, minWidth: 1100, minHeight: 700, backgroundColor: '#0b1020', title: 'ClipHive 影巢', icon: winIconPath, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, webviewTag: true } });
+  mainWin = new BrowserWindow({ width: 1360, height: 860, minWidth: 1100, minHeight: 700, backgroundColor: '#0b1020', title: 'ClipHive 影巢', icon: resolveAppIconPath(), webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, webviewTag: true } });
   mainWin.setMenuBarVisibility(false);
   if (process.env.VITE_DEV) mainWin.loadURL('http://localhost:5173'); else mainWin.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   // 关闭主窗口时同步销毁所有后台隐藏的账号窗口并彻底退出，防止残留进程占端口
@@ -1068,8 +1092,15 @@ function setupIpc() {
       if (isVideo) {
         const size = fs.statSync(actualPath).size;
         if (size > 10 * 1024 * 1024 || /\.(?:mov|mkv)$/i.test(ext)) {
-          tempCompressed = path.join(engine.dataDir, 'assets', `rev_tmp_${Date.now()}.mp4`);
-          targetFile = await buildReversePromptVideo({ videoFile: actualPath, outVideo: tempCompressed });
+          await ffmpegMgr.ensureFfmpeg(engine.dataDir, appFetch).catch(() => {});
+          if (ffmpegMgr.findFfmpeg(engine.dataDir).path) {
+            tempCompressed = path.join(engine.dataDir, 'assets', `rev_tmp_${Date.now()}.mp4`);
+            targetFile = await buildReversePromptVideo({ videoFile: actualPath, outVideo: tempCompressed });
+          } else if (size <= 18 * 1024 * 1024 && ext === '.mp4') {
+            targetFile = actualPath;
+          } else {
+            throw new Error('视频体积较大需要压缩，但当前未就绪 FFmpeg（请保持网络畅通稍等软件自动下载视频组件后重试）');
+          }
         }
       }
       const res = await llm.reversePromptFromMedia({
@@ -1666,6 +1697,7 @@ if (!gotLock) {
   });
   app.whenReady().then(() => {
     const dataDir = path.join(app.getPath('userData'), 'data');
+    ffmpegMgr.setRuntimeDataDir(dataDir);
     activityLog = new ActivityLog({
       dir: dataDir,
       onEntry: (e) => mainWin && !mainWin.isDestroyed() && mainWin.webContents.send('log:entry', e),
@@ -1772,13 +1804,30 @@ if (!gotLock) {
         return up;
       },
     });
-    realDriver = makeRealDriver(adapters, openAccountWindow);
+    realDriver = makeRealDriver(adapters, openAccountWindow, {
+      ensureFfmpegFn: () => ffmpegMgr.ensureFfmpeg(dataDir, appFetch),
+    });
     if (engine.state.settings.mode === 'real') engine.driver = realDriver;
     engine.start();
     api = startApi(engine, 8765, appFetch);
     setupIpc();
     createMainWindow();
     activityLog.add('ok', 'system', `ClipHive 影巢 v${pkg.version || '1.0.0'} 已启动（当前为${engine.state.settings.mode === 'real' ? '真实网页模式' : '演示模式'}，已载入 ${engine.state.accounts.length} 个队员账号、${engine.state.projects.length} 个项目${engine.paused ? '；检测到上次未完成任务，已默认暂停派单，点顶部「▶ 继续开工」即可恢复' : ''}）`);
+    // 新电脑免配置保障：若系统与私有目录均未检测到 FFmpeg，启动 3 秒后静默后台下载官方校验版单文件 FFmpeg，保证拼片/尾帧/反推开箱即用
+    setTimeout(() => {
+      if (!ffmpegMgr.findFfmpeg(dataDir).path) {
+        activityLog && activityLog.add('info', 'system', '检测到本机尚未安装 FFmpeg，正在后台静默配置内置视频处理引擎（仅首次需要，不影响当前操作）…');
+        ffmpegMgr.installPrivateFfmpeg(dataDir, appFetch)
+          .then((r) => {
+            if (r && !r.alreadyInstalled) {
+              activityLog && activityLog.add('ok', 'system', `✅ 内置视频处理引擎 FFmpeg 已自动就绪（${r.sizeMB} MB），多镜头拼片、尾帧续写与爆款反推已全部激活`);
+            }
+          })
+          .catch((e) => {
+            activityLog && activityLog.add('warn', 'system', `后台配置 FFmpeg 暂未完成（${e.message || e}），将在首次拼片时自动重试`);
+          });
+      }
+    }, 3000);
     // 启动 6 秒后在后台静默检查一次软件更新（有新版则在顶部亮起「一键更新」胶囊，无新版零打扰）
     setTimeout(() => {
       const repo = updater.normalizeRepo(engine.state.settings.updateRepo || pkg.updateRepo || updater.DEFAULT_REPO);
