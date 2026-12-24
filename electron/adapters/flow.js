@@ -165,36 +165,80 @@ async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = nul
     }
 
     if (st.onHome && Date.now() - lastClickAt > 3500) {
-      // 首页的「專案」标签和「新增專案」按钮需要真实鼠标点击（Angular Material 常忽略合成 el.click()）；新短片优先点一次「新增專案」，若未跳转则立刻兜底进已有专案！
+      // 1. 先把「新增專案」或项目卡片即时滚入视口中央（防止在隐藏 1120x800 窗口里 y=778 超出 768px 视口导致 CDP clickAt 被丢弃！）
+      await page.eval(`((wantFresh, triedNew) => {
+        const findNewEl = () => document.querySelector(${JSON.stringify(SEL.newProjectBtn)})
+          || Array.from(document.querySelectorAll('button')).find((b) => /(?:新增專案|新建專案|新建项目|new\\s*project|\\+\\s*專案)/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+        const target = (wantFresh && triedNew < 2 ? findNewEl() : null)
+          || document.querySelector(${JSON.stringify(SEL.projectLink)})
+          || findNewEl();
+        if (target) {
+          target.scrollIntoView({ block: 'center', behavior: 'instant' });
+          let p = target.parentElement;
+          while (p && p !== document.body) {
+            const s = getComputedStyle(p);
+            if ((s.overflowY === 'auto' || s.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 20) {
+              const pr = p.getBoundingClientRect();
+              const tr = target.getBoundingClientRect();
+              if (tr.bottom > pr.bottom || tr.top < pr.top) {
+                p.scrollTop += (tr.top - pr.top) - Math.max(40, (pr.height - tr.height) / 2);
+              }
+            }
+            p = p.parentElement;
+          }
+        }
+      })(${JSON.stringify(!!preferFresh)}, ${triedNewCount})`).catch(() => {});
+      await sleep(260);
+
+      // 2. 测量可见交集中心坐标（确保 x/y 100% 落在 [0, innerWidth] x [0, innerHeight] 视口内！）
       const navRes = await page.eval(`((wantFresh, triedNew) => {
-        const ptOf = (el) => {
+        const visPtOf = (el) => {
           if (!el) return null;
-          el.scrollIntoView({ block: 'center' });
           const r = el.getBoundingClientRect();
-          return r.width > 4 && r.height > 4 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+          if (r.width <= 4 || r.height <= 4) return null;
+          const left = Math.max(4, r.left);
+          const right = Math.min(window.innerWidth - 4, r.right);
+          const top = Math.max(4, r.top);
+          const bottom = Math.min(window.innerHeight - 4, r.bottom);
+          if (right <= left || bottom <= top) return null;
+          return { x: Math.round((left + right) / 2), y: Math.round((top + bottom) / 2) };
         };
         const findNew = () => {
           const newBtn = document.querySelector(${JSON.stringify(SEL.newProjectBtn)})
-            || Array.from(document.querySelectorAll('button')).find((b) => /(?:新增專案|新建專案|新建项目|new\s*project|\+\s*專案)/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+            || Array.from(document.querySelectorAll('button')).find((b) => /(?:新增專案|新建專案|新建项目|new\\s*project|\\+\\s*專案)/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
           if (newBtn && !newBtn.disabled) {
-            const p = ptOf(newBtn);
+            const p = visPtOf(newBtn);
             if (p) return { kind: 'new', ...p };
+            newBtn.click();
+            return { kind: 'new', domClicked: true };
           }
           return null;
         };
-        if (wantFresh && triedNew < 1) {
+        if (wantFresh && triedNew < 2) {
           const nw = findNew();
           if (nw) return nw;
         }
         const link = document.querySelector(${JSON.stringify(SEL.projectLink)});
         if (link && link.getAttribute('href')) {
-          const p = ptOf(link);
+          const p = visPtOf(link);
           return { kind: 'link', href: link.href || '', ...(p || {}) };
         }
+        // 兜底：若项目卡片不是 <a> 标签，直接点第一张项目卡片缩略图（「編輯專案名稱」按钮左侧）
+        if (triedNew >= 2) {
+          const editBtn = Array.from(document.querySelectorAll('button')).find((b) => /編輯專案名稱|编辑项目名称|rename/i.test(b.getAttribute('aria-label') || ''));
+          if (editBtn) {
+            const er = editBtn.getBoundingClientRect();
+            if (er.width > 0 && er.left > 140) {
+              const cx = Math.max(20, Math.round(er.left - 110));
+              const cy = Math.min(window.innerHeight - 20, Math.max(20, Math.round(er.top + 45)));
+              return { kind: 'card', x: cx, y: cy };
+            }
+          }
+        }
         const tabs = Array.from(document.querySelectorAll('[role="tab"], button'));
-        const prjTab = tabs.find((t) => /^(?:grid_view\s*)?(?:專案|专案|项目|projects?)$/i.test((t.innerText || '').trim()));
+        const prjTab = tabs.find((t) => /^(?:grid_view\\s*)?(?:專案|专案|项目|projects?)$/i.test((t.innerText || '').trim()));
         if (prjTab && prjTab.getAttribute('aria-selected') !== 'true') {
-          const p = ptOf(prjTab);
+          const p = visPtOf(prjTab);
           if (p) return { kind: 'tab', ...p };
         }
         const nwFallback = findNew();
@@ -210,7 +254,15 @@ async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = nul
         if (navRes.kind === 'link' || navRes.kind === 'new') {
           lastClickAt = Date.now();
           await sleep(2200);
-          // 若点击 <a> 后路由还没切走，兜底直接用 href 跳转进入项目工作区
+          // 若点击「新增專案」后仍在首页，补发原生 DOM click；若点击 <a> 仍在首页，直接 load(href)
+          if (navRes.kind === 'new' && !navRes.domClicked && !/\/project\//i.test(page.url())) {
+            await page.eval(`(() => {
+              const b = document.querySelector(${JSON.stringify(SEL.newProjectBtn)})
+                || Array.from(document.querySelectorAll('button')).find((x) => /(?:新增專案|新建專案|新建项目|new\\s*project|\\+\\s*專案)/i.test((x.innerText || x.getAttribute('aria-label') || '').trim()));
+              if (b) b.click();
+            })()`).catch(() => {});
+            await sleep(1600);
+          }
           if (navRes.kind === 'link' && navRes.href && !/\/project\//i.test(page.url())) {
             await page.load(navRes.href, 30000).catch(() => {});
           }
