@@ -1,0 +1,701 @@
+const fs = require('fs');
+const path = require('path');
+const { MuseWebPage } = require('./museWebPage');
+
+// Google Vids (https://vids.new -> docs.google.com/videos/.../edit) 真实网页适配器
+// 基于实测 Wiz GM3 DOM 选择器：
+// - 右侧栏入口: #content-library-rail-video-generation-element
+// - 侧边面板: .appsDocsAiGenerativeaiVideoUiSidebarWizVideogensidebarWideSideSheet
+// - 模式标签: [role="tab"].collapsiblePromptBoxTabButton (0: 建立/Create, 1: 編輯/Edit, 2: 動畫/Animate, 3: 增補/Extend)
+// - 提示词框: div[contenteditable="true"].promptTextAreaPromptRichTextInputInternal
+// - 素材上传触发: button.videoGenCreationViewFileInputsInputSelectButton -> 弹出 .flixStashPopoverInputSelectMenuButton + input[type="file"]
+// - 生成设置按钮: button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonGenerationSettingsButton
+// - 剩余秒数图标: button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonQuotaInfoIconButton (aria-label="還剩 490 秒")
+// - 提交生成按钮: button.collapsiblePromptBoxGenerateButton
+// - 备选导出菜单: #docs-file-menu -> 下載/下载/Download -> MP4 (.mp4)
+
+const VIDS_NEW = 'https://vids.new';
+
+const SEL = {
+  railBtn: '#content-library-rail-video-generation-element',
+  sidePanel: '.appsDocsAiGenerativeaiVideoUiSidebarWizVideogensidebarWideSideSheet',
+  galleryBtn: '.appsDocsAiGenerativeaiVideoUiSidebarWizVideogensidebarShowInspirationGalleryButton',
+  tabBtn: '[role="tab"].collapsiblePromptBoxTabButton',
+  promptBox: 'div[contenteditable="true"].promptTextAreaPromptRichTextInputInternal',
+  uploadTrigger: 'button.videoGenCreationViewFileInputsInputSelectButton',
+  uploadPopoverBtn: 'button.flixStashPopoverInputSelectMenuButton',
+  uploadWrapper: '.videoGenCreationViewImageSelectTooltipAnchorWrapper',
+  settingsBtn: 'button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonGenerationSettingsButton',
+  settingsDialog: '.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonMenu',
+  quotaBtn: 'button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonQuotaInfoIconButton',
+  generateBtn: 'button.collapsiblePromptBoxGenerateButton',
+  fileMenu: '#docs-file-menu',
+  uploadMark: 'data-cliphive-vids-upload',
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 解析 Google Vids 剩余秒数文案（兼容简繁英：如 "還剩 490 秒" / "还剩 490 秒" / "490 seconds left" / "490s remaining"） */
+function parseVidsQuotaLabel(label, now = Date.now()) {
+  const s = String(label || '').normalize('NFKC').trim();
+  const m =
+    /(?:還剩|还剩|剩余|剩餘)\s*(\d+)\s*(?:秒|s\b)/i.exec(s) ||
+    /(\d+)\s*(?:seconds?|secs?|s)\s*(?:left|remaining)/i.exec(s) ||
+    /(\d+)\s*(?:clips?|videos?|條|条)\s*(?:left|remaining|剩)/i.exec(s) ||
+    /(\d+)/.exec(s);
+  if (!m) return { remainingSec: null, credits: 0, label: s, readAt: now };
+  const val = Number(m[1]);
+  const remainingSec = Number.isFinite(val) && val >= 0 ? val : null;
+  return {
+    plan: 'Google Vids (Omni)',
+    remainingSec,
+    remainingLabel: `${remainingSec} 秒`,
+    // 统一映射为 credits（以秒为单位，生成 1 条 10 秒视频耗 10）
+    credits: remainingSec ?? 0,
+    usedPercent: remainingSec !== null ? Math.max(0, Math.min(100, Math.round(((500 - Math.min(500, remainingSec)) / 500) * 100))) : null,
+    additional: remainingSec !== null ? { usedPercent: null, remainingLabel: `剩余 ${remainingSec} 秒`, remainingApprox: remainingSec, expiryLabel: '月初重置' } : null,
+    readAt: now,
+  };
+}
+
+/** 等待 Google Vids 编辑器加载完成（识别是否跳到了 Google 登录页） */
+async function waitEditorReady(page, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const u = page.url();
+    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(u)) return 'login';
+    const st = await page.eval(`(() => {
+      const rail = document.querySelector(${JSON.stringify(SEL.railBtn)})
+        || Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => /AI\s*(?:影片|短片|视频|video)|veo|generate\s*video/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')));
+      const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)});
+      const loginForm = document.querySelector('input[type="email"], input[type="password"], input#identifierId');
+      return {
+        ready: !!(rail || panel),
+        login: !rail && !panel && !!loginForm,
+      };
+    })()`).catch(() => ({ ready: false, login: false }));
+    if (st.ready) return 'ready';
+    if (st.login) return 'login';
+    await sleep(700);
+  }
+  return 'timeout';
+}
+
+/** 自动处理 Google Vids 新建文档时弹出的「讓我們開始創作吧」引导弹窗（选画幅并点「製作 AI 影片」或关闭弹窗，避免遮挡右侧 AI 面板） */
+async function dismissWelcomeModal(page, aspectRatio = '9:16') {
+  for (let i = 0; i < 4; i++) {
+    const step = await page.eval(`((portrait) => {
+      const dlgs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter((d) => {
+        const r = d.getBoundingClientRect();
+        return r.width > 300 && r.height > 200;
+      });
+      const dlg = dlgs.find((d) => /開始創作|开始创作|製作\s*AI|制作\s*AI|空白影片|空白视频|start creating|create.*video|blank video/i.test(d.innerText || ''));
+      if (!dlg) return null;
+
+      // 1. 先选好 直向(9:16) 或 橫向(16:9)
+      const ratioRe = portrait ? /^(?:直向|竖向|豎向|直式|portrait)$/i : /^(?:橫向|横向|橫式|landscape)$/i;
+      const ratioBtn = Array.from(dlg.querySelectorAll('button, [role="button"], [role="radio"], [role="option"]')).find((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 20 && r.height > 16 && ratioRe.test((b.innerText || b.getAttribute('aria-label') || '').replace(/✓/g, '').trim());
+      });
+      if (ratioBtn && ratioBtn.getAttribute('aria-checked') !== 'true' && ratioBtn.getAttribute('aria-pressed') !== 'true' && !/✓/.test(ratioBtn.innerText || '')) {
+        const r = ratioBtn.getBoundingClientRect();
+        return { kind: 'ratio', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+
+      // 2. 优先点「製作 AI 影片 / Create AI video」卡片（一步直达 AI 短片面板！）
+      const aiCard = Array.from(dlg.querySelectorAll('button, [role="button"], a, div')).find((el) => {
+        const r = el.getBoundingClientRect();
+        const t = (el.innerText || '').trim();
+        return r.width > 80 && r.width < 360 && r.height > 60 && r.height < 320 && /製作\s*AI\s*影片|制作\s*AI\s*视频|create\s*(?:an\s*)?ai\s*video/i.test(t) && !/編輯影片|编辑视频|虛擬化身|虚拟化身/.test(t);
+      });
+      if (aiCard) {
+        const r = aiCard.getBoundingClientRect();
+        return { kind: 'ai_card', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+
+      // 3. 备选：点右上角关闭 ✕ 或「空白影片」
+      const closeBtn = Array.from(dlg.querySelectorAll('button, [role="button"]')).find((b) => {
+        const r = b.getBoundingClientRect();
+        const al = (b.getAttribute('aria-label') || b.getAttribute('data-tooltip') || b.innerText || '').trim();
+        return r.width > 12 && r.height > 12 && (/close|關閉|关闭|取消|✕|×/i.test(al) || /空白影片|空白视频|blank/i.test(al));
+      });
+      if (closeBtn) {
+        const r = closeBtn.getBoundingClientRect();
+        return { kind: 'close', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+      return { kind: 'esc' };
+    })(${JSON.stringify(aspectRatio === '9:16')})`).catch(() => null);
+
+    if (!step) break;
+    if (step.kind === 'esc') {
+      await page.pressEscape().catch(() => {});
+    } else {
+      await page.clickAt(step.x, step.y);
+    }
+    await sleep(900);
+    if (step.kind === 'ai_card' || step.kind === 'close') break;
+  }
+}
+
+/** 确保右侧「AI 短片」侧边栏打开（自动先关欢迎弹窗，再耐心等待 Wiz 懒加载完毕并点击） */
+async function ensureAiSidebarOpen(page, aspectRatio = '9:16') {
+  await dismissWelcomeModal(page, aspectRatio);
+  for (let attempt = 0; attempt < 15; attempt++) {
+    if (attempt === 2 || attempt === 6) await dismissWelcomeModal(page, aspectRatio);
+    const info = await page.eval(`(() => {
+      const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)})
+        || document.querySelector(${JSON.stringify(SEL.promptBox)});
+      if (panel && panel.getBoundingClientRect().width > 50) return { open: true };
+      const btn = document.querySelector(${JSON.stringify(SEL.railBtn)})
+        || Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 12 && r.height > 12 && /AI\s*(?:影片|短片|视频|video)|veo|generate\s*video/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || ''));
+        });
+      if (!btn) return { open: false, pt: null };
+      const r = btn.getBoundingClientRect();
+      return { open: false, pt: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } };
+    })()`).catch(() => ({ open: false, pt: null }));
+    if (info.open) return true;
+    if (info.pt) {
+      await page.clickAt(info.pt.x, info.pt.y);
+      await sleep(1000);
+    } else {
+      await sleep(1000);
+    }
+  }
+  const finalCheck = await page.eval(`(() => {
+    const p = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document.querySelector(${JSON.stringify(SEL.promptBox)});
+    return !!(p && p.getBoundingClientRect().width > 50);
+  })()`).catch(() => false);
+  return finalCheck;
+}
+
+/** 关闭灵感范例库，避免范例视频干扰结果识别 */
+async function hideInspirationGallery(page) {
+  const pt = await page.eval(`(() => {
+    const b = document.querySelector(${JSON.stringify(SEL.galleryBtn)});
+    if (!b || b.getAttribute('aria-pressed') !== 'true') return null;
+    const r = b.getBoundingClientRect();
+    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })()`).catch(() => null);
+  if (pt) {
+    await page.clickAt(pt.x, pt.y);
+    await sleep(400);
+  }
+}
+
+async function checkSession(win) {
+  const page = new MuseWebPage(win.webContents);
+  if (!/docs\.google\.com\/videos\//i.test(page.url())) {
+    await page.load(VIDS_NEW, 45000);
+  }
+  const st = await waitEditorReady(page, 25000);
+  return { loggedIn: st === 'ready' };
+}
+
+/** 读取 Google Vids 真实剩余秒数额度（打开生成设定弹窗读取 QuotaInfoIconButton） */
+async function readQuota(win) {
+  const page = new MuseWebPage(win.webContents);
+  if (!/docs\.google\.com\/videos\//i.test(page.url())) {
+    await page.load(VIDS_NEW, 45000);
+  }
+  const st = await waitEditorReady(page, 30000);
+  if (st === 'login') throw new Error('LOGIN_EXPIRED');
+  if (st !== 'ready') throw new Error('Google Vids 编辑器加载超时');
+
+  const opened = await ensureAiSidebarOpen(page, '9:16');
+  if (!opened) throw new Error('未能打开 Google Vids 右侧 AI 短片面板');
+
+  try {
+    const pt = await page.eval(`(() => {
+      const b = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })()`);
+    if (!pt) throw new Error('未找到 Google Vids 生成设置按钮');
+    await page.clickAt(pt.x, pt.y);
+
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      await sleep(350);
+      const label = await page.eval(`(() => {
+        const qb = document.querySelector(${JSON.stringify(SEL.quotaBtn)});
+        if (qb) {
+          const al = qb.getAttribute('aria-label') || qb.getAttribute('data-tooltip') || qb.innerText || '';
+          if (al.trim()) return al.trim();
+        }
+        const dlg = document.querySelector(${JSON.stringify(SEL.settingsDialog)}) || document.querySelector('[role="dialog"][aria-label*="設定"], [role="dialog"][aria-label*="设置"], [role="dialog"][aria-label*="setting" i]');
+        if (!dlg) return '';
+        const txt = dlg.innerText || '';
+        const m = /(?:還剩|还剩|剩余)\s*\d+\s*秒|\d+\s*(?:seconds?|s)\s*(?:left|remaining)/i.exec(txt);
+        return m ? m[0] : '';
+      })()`).catch(() => '');
+      if (label) {
+        const parsed = parseVidsQuotaLabel(label);
+        if (parsed.remainingSec !== null) return parsed;
+      }
+    }
+    throw new Error('未能从生成设定中读取到剩余秒数');
+  } finally {
+    await page.pressEscape().catch(() => {});
+  }
+}
+
+/** 切换 AI 短片子标签（hasImage=true 选「動畫/Animate」，否则选「建立/Create」） */
+async function selectModeTab(page, wantAnimate) {
+  const pt = await page.eval(`((wantAnim) => {
+    const tabs = Array.from(document.querySelectorAll(${JSON.stringify(SEL.tabBtn)}));
+    if (!tabs.length) return null;
+    const re = wantAnim ? /動畫|动画|animate/i : /建立|创建|create/i;
+    const target = tabs.find((t) => re.test((t.getAttribute('aria-label') || '') + ' ' + (t.innerText || ''))) || tabs[wantAnim ? 2 : 0];
+    if (!target || target.getAttribute('aria-selected') === 'true') return null;
+    const r = target.getBoundingClientRect();
+    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })(${JSON.stringify(!!wantAnimate)})`);
+  if (pt) {
+    await page.clickAt(pt.x, pt.y);
+    await sleep(500);
+  }
+}
+
+/** 在生成设置中选择画幅比例（9:16 直式 vs 16:9 横式）并确保数量为 ×1（省额度） */
+async function configureGenerationSettings(page, aspectRatio = '9:16', durationSec = 8) {
+  const pt = await page.eval(`(() => {
+    const b = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })()`);
+  if (!pt) return;
+  await page.clickAt(pt.x, pt.y);
+  await sleep(500);
+
+  const wantPortrait = aspectRatio === '9:16';
+  const clicks = await page.eval(`((portrait, dur) => {
+    const dlg = document.querySelector(${JSON.stringify(SEL.settingsDialog)}) || document.querySelector('[role="dialog"]');
+    if (!dlg) return [];
+    const pts = [];
+    const addPt = (el) => {
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) pts.push({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+    };
+    // 1. 画幅比例：直式(9:16) vs 橫式(16:9)
+    const radios = Array.from(dlg.querySelectorAll('[role="radio"]'));
+    const ratioRe = portrait ? /直式|竖屏|豎屏|portrait|9:16|vertical/i : /橫式|横式|横屏|landscape|16:9|horizontal/i;
+    const rBtn = radios.find((b) => ratioRe.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
+    if (rBtn && rBtn.getAttribute('aria-checked') !== 'true') addPt(rBtn);
+
+    // 2. 变化版本数量固定 ×1，绝不浪费免费秒数
+    const x1 = radios.find((b) => /^1\s*個|1\s*个|\b1\s*variation|×1|\bx1\b/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
+    if (x1 && x1.getAttribute('aria-checked') !== 'true') addPt(x1);
+
+    // 3. 时长滑块（3~15 秒）
+    const slider = dlg.querySelector('input[type="range"], [role="slider"]');
+    if (slider && slider.tagName === 'INPUT') {
+      const target = Math.max(3, Math.min(15, Number(dur) || 8));
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      if (setter) setter.call(slider, String(target)); else slider.value = String(target);
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      slider.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return pts;
+  })(${JSON.stringify(wantPortrait)}, ${JSON.stringify(durationSec)})`).catch(() => []);
+
+  for (const c of clicks) {
+    await page.clickAt(c.x, c.y);
+    await sleep(250);
+  }
+  await page.pressEscape().catch(() => {});
+  await sleep(300);
+}
+
+/** 上传本地首帧图片到 Google Vids（支持 FileChooser 静默注入 + 弹窗「上傳」按钮 + 隐藏 input[type="file"] 三重兜底） */
+async function uploadReferenceImage(page, imagePath) {
+  const trigPt = await page.eval(`(() => {
+    const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document;
+    const b = panel.querySelector(${JSON.stringify(SEL.uploadTrigger)})
+      || Array.from(panel.querySelectorAll('button, [role="button"]')).find((x) => {
+        const r = x.getBoundingClientRect();
+        return r.width > 12 && r.height > 12 && /(?:加入圖片|添加图片|新增圖片|上傳圖片|上传图片|add\s*image|upload|insert\s*image)/i.test((x.getAttribute('aria-label') || '') + ' ' + (x.getAttribute('data-tooltip') || '') + ' ' + (x.innerText || ''));
+      });
+    if (!b) return null;
+    b.scrollIntoView({ block: 'center' });
+    const r = b.getBoundingClientRect();
+    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })()`);
+  if (!trigPt) throw new Error('未找到 Google Vids「加入圖片/素材」按钮');
+
+  // 路径 1：部分版本点击触发按钮即直接弹系统文件选择器，先用 CDP FileChooser 拦截 1.5 秒
+  let injected = await page.uploadViaFileChooser(() => page.clickAt(trigPt.x, trigPt.y), [imagePath], 1500);
+
+  // 路径 2：弹出二级菜单（「上傳 / 從電腦上傳 / Upload」）时，用 CDP FileChooser 静默点「上傳」按钮
+  if (!injected) {
+    const end = Date.now() + 6000;
+    let localBtnPt = null;
+    let markedInput = false;
+    while (Date.now() < end && !localBtnPt && !markedInput) {
+      await sleep(300);
+      const probe = await page.eval(`(() => {
+        document.querySelectorAll('[${SEL.uploadMark}]').forEach((e) => e.removeAttribute('${SEL.uploadMark}'));
+        const candidates = [
+          ...Array.from(document.querySelectorAll(${JSON.stringify(SEL.uploadPopoverBtn)})),
+          ...Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"], [role="dialog"] button, .goog-menu [role="menuitem"], .VfPpkd-xl07Ob [role="menuitem"]')),
+        ];
+        const localBtn = candidates.find((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 12 && r.height > 12 && /(?:上傳|上传|電腦|电脑|upload|computer|device)/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+        });
+        if (localBtn) {
+          const sibInput = localBtn.parentElement && localBtn.parentElement.querySelector('input[type="file"]');
+          if (sibInput) {
+            sibInput.setAttribute('${SEL.uploadMark}', '1');
+            return { marked: true };
+          }
+          const r = localBtn.getBoundingClientRect();
+          return { btn: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } };
+        }
+        const wrappers = Array.from(document.querySelectorAll(${JSON.stringify(SEL.uploadWrapper)}));
+        for (let i = wrappers.length - 1; i >= 0; i--) {
+          const inp = wrappers[i].querySelector('input[type="file"]');
+          if (inp) { inp.setAttribute('${SEL.uploadMark}', '1'); return { marked: true }; }
+        }
+        const all = Array.from(document.querySelectorAll('input[type="file"]'));
+        if (all.length) {
+          all[all.length - 1].setAttribute('${SEL.uploadMark}', '1');
+          return { marked: true };
+        }
+        return {};
+      })()`).catch(() => ({}));
+      if (probe.marked) markedInput = true;
+      else if (probe.btn) localBtnPt = probe.btn;
+    }
+
+    if (markedInput) {
+      injected = await page.setFiles(`[${SEL.uploadMark}="1"]`, [imagePath]);
+    } else if (localBtnPt) {
+      injected = await page.uploadViaFileChooser(() => page.clickAt(localBtnPt.x, localBtnPt.y), [imagePath], 6000);
+      if (!injected) {
+        // 点击「上傳」后可能延迟挂载了 input[type="file"]，兜底再扫一次 DOM
+        await sleep(500);
+        const lateMark = await page.eval(`(() => {
+          document.querySelectorAll('[${SEL.uploadMark}]').forEach((e) => e.removeAttribute('${SEL.uploadMark}'));
+          const all = Array.from(document.querySelectorAll('input[type="file"]'));
+          const inp = all[all.length - 1];
+          if (!inp) return false;
+          inp.setAttribute('${SEL.uploadMark}', '1');
+          return true;
+        })()`).catch(() => false);
+        if (lateMark) injected = await page.setFiles(`[${SEL.uploadMark}="1"]`, [imagePath]);
+      }
+    }
+  }
+  if (!injected) throw new Error('未找到 Google Vids 本地图片上传控件');
+
+  // 等待缩略图出现在输入区内
+  const confirmEnd = Date.now() + 20000;
+  while (Date.now() < confirmEnd) {
+    await sleep(500);
+    const attached = await page.eval(`(() => {
+      const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)});
+      if (!panel) return false;
+      // 出现移除素材按钮或预览缩略图即说明上传完成
+      const hasRemove = Array.from(panel.querySelectorAll('button')).some((b) => /移除|刪除|删除|remove|delete/i.test(b.getAttribute('aria-label') || ''));
+      const imgs = Array.from(panel.querySelectorAll('img')).filter((i) => i.getBoundingClientRect().width > 24 && (i.src.startsWith('blob:') || i.src.startsWith('data:') || i.src.includes('googleusercontent')));
+      return hasRemove || imgs.length > 0;
+    })()`).catch(() => false);
+    if (attached) return true;
+  }
+  return true;
+}
+
+/** 方式 A：直接从侧边栏新生成的 <video> 节点拉取字节落盘 */
+async function tryDirectVideoFetch(page, src, destFile) {
+  const res = await page.eval(`(async (u) => {
+    try {
+      const r = await fetch(u, { credentials: 'include' });
+      if (!r.ok) return { ok: false, err: 'HTTP ' + r.status };
+      const b = await r.blob();
+      if (b.size < 10000) return { ok: false, err: 'too small' };
+      const a = new Uint8Array(await b.arrayBuffer());
+      let s = '';
+      for (let i = 0; i < a.length; i += 65536) s += String.fromCharCode.apply(null, a.subarray(i, i + 65536));
+      return { ok: true, size: b.size, b64: btoa(s) };
+    } catch (e) { return { ok: false, err: String(e) }; }
+  })(${JSON.stringify(src)})`, 120000).catch(() => ({ ok: false }));
+  if (res && res.ok && res.b64) {
+    fs.mkdirSync(path.dirname(destFile), { recursive: true });
+    fs.writeFileSync(destFile, Buffer.from(res.b64, 'base64'));
+    return destFile;
+  }
+  return null;
+}
+
+/** 方式 B（官方兜底）：点击生成的短片插入场景 -> 点击「檔案 -> 下載 -> MP4 影片 (.mp4)」并由 Electron session 拦截保存 */
+async function exportViaFileMenu(win, page, destFile) {
+  fs.mkdirSync(path.dirname(destFile), { recursive: true });
+  const ses = win.webContents.session;
+
+  return new Promise(async (resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      ses.removeListener('will-download', onDownload);
+      reject(new Error('Google Vids 导出 MP4 超时'));
+    }, 180000);
+
+    let downloadStarted = false;
+    function onDownload(_event, item) {
+      if (item.getSavePath && item.getSavePath()) return;
+      if (downloadStarted || settled) {
+        try { item.cancel(); } catch { /* ignore */ }
+        return;
+      }
+      downloadStarted = true;
+      item.setSavePath(destFile);
+      item.once('done', (_e, state) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        removeDlListener();
+        if (state === 'completed' && fs.existsSync(destFile)) resolve(destFile);
+        else reject(new Error('MP4 下载中断：' + state));
+      });
+    }
+    ses.on('will-download', onDownload);
+    const removeDlListener = () => setTimeout(() => { try { ses.removeListener('will-download', onDownload); } catch { /* ignore */ } }, 2000);
+
+    try {
+      // 1. 打开左上角「檔案 / 文件 / File」
+      const filePt = await page.eval(`(() => {
+        const b = document.querySelector(${JSON.stringify(SEL.fileMenu)});
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`);
+      if (!filePt) throw new Error('未找到左上角「檔案」菜单');
+      await page.clickAt(filePt.x, filePt.y);
+      await sleep(500);
+
+      // 2. 悬停/点击「下載 / 下载 / Download」子菜单
+      const dlPt = await page.eval(`(() => {
+        const items = Array.from(document.querySelectorAll('[role="menuitem"].goog-submenu, [role="menuitem"]'));
+        const dl = items.find((e) => {
+          const r = e.getBoundingClientRect();
+          return r.width > 0 && /^(?:下載|下载|download)/i.test((e.innerText || '').trim());
+        });
+        if (!dl) return null;
+        const r = dl.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`);
+      if (!dlPt) throw new Error('未找到「下載」子菜单');
+      await page.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dlPt.x, y: dlPt.y });
+      await page.clickAt(dlPt.x, dlPt.y);
+      await sleep(600);
+
+      // 3. 点击「MP4 影片 (.mp4)」
+      const mp4Pt = await page.eval(`(() => {
+        const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+        const m = items.find((e) => {
+          const r = e.getBoundingClientRect();
+          return r.width > 0 && /\.mp4|MP4/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''));
+        });
+        if (!m) return null;
+        const r = m.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`);
+      if (!mp4Pt) throw new Error('未找到「MP4 (.mp4)」下载项');
+      await page.clickAt(mp4Pt.x, mp4Pt.y);
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        removeDlListener();
+        reject(e);
+      }
+    }
+  });
+}
+
+async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:16', onStep = () => {}, isCancelled = () => false }) {
+  const markStep = (t) => { try { onStep(t); } catch { /* ignore */ } };
+  if (stage === 'image') {
+    return { ok: false, code: 'ERROR', message: 'Google Vids 仅用于直接生成视频（请取消勾选“先出分镜图”或使用定稿表格原图模式）' };
+  }
+  const page = new MuseWebPage(win.webContents);
+  markStep('1/6 打开 Vids 编辑器');
+  // 每次新建一个干净的空白影片项目，方便直接插入并导出单段 MP4
+  await page.load(VIDS_NEW, 45000);
+  if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
+  const st = await waitEditorReady(page, 45000);
+  if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
+  if (st === 'login') return { ok: false, code: 'LOGIN_EXPIRED', message: 'Google Vids 登录态失效，请重新登录' };
+  if (st !== 'ready') return { ok: false, code: 'ERROR', message: 'Google Vids 编辑器加载超时' };
+
+  markStep('2/6 配置画幅与时长');
+  const opened = await ensureAiSidebarOpen(page, aspectRatio);
+  if (!opened) return { ok: false, code: 'ERROR', message: '无法打开 Google Vids 右侧 AI 短片面板' };
+
+  await hideInspirationGallery(page);
+
+  const hasImage = !!(shot.sourceImage && fs.existsSync(shot.sourceImage));
+  await selectModeTab(page, hasImage);
+
+  const durNum = parseInt(String(shot.duration || '8'), 10) || 8;
+  await configureGenerationSettings(page, aspectRatio, durNum);
+
+  if (hasImage) {
+    markStep('3/6 上传首帧原图');
+    try {
+      await uploadReferenceImage(page, shot.sourceImage);
+    } catch (e) {
+      return { ok: false, code: 'ERROR', message: '上传首帧图失败：' + String(e.message || e) };
+    }
+  }
+  if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
+
+  // 记录生成前侧边栏已有的 video src 基线
+  const baselineSrcs = await page.eval(`(() => {
+    const p = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document;
+    return Array.from(p.querySelectorAll('video')).map((v) => v.currentSrc || v.src || '').filter(Boolean);
+  })()`).catch(() => []);
+
+  markStep('4/6 写入提示词并提交');
+  // 聚焦 contenteditable 提示词输入框并写入提示词
+  const promptPt = await page.eval(`(() => {
+    const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document;
+    const boxes = Array.from(panel.querySelectorAll(${JSON.stringify(SEL.promptBox)}));
+    const box = boxes.find((b) => b.getBoundingClientRect().width > 40);
+    if (!box) return null;
+    box.focus();
+    box.innerText = '';
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    const r = box.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(24, r.height / 2)) };
+  })()`);
+  if (!promptPt) return { ok: false, code: 'ERROR', message: '未找到 Google Vids 提示词输入框' };
+  await page.clickAt(promptPt.x, promptPt.y);
+  await sleep(200);
+  const promptText = shot.videoPrompt || shot.voiceover || '';
+  await page.insertText(promptText);
+  await sleep(450);
+  const insertedLen = await page.eval(`((txt) => {
+    const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document;
+    const box = Array.from(panel.querySelectorAll(${JSON.stringify(SEL.promptBox)})).find((b) => b.getBoundingClientRect().width > 40);
+    if (!box) return 0;
+    const cur = (box.innerText || '').trim();
+    if (cur.length > 0) return cur.length;
+    box.focus();
+    try { document.execCommand('insertText', false, txt); } catch {}
+    return (box.innerText || '').trim().length;
+  })(${JSON.stringify(promptText)})`).catch(() => 0);
+  if (!insertedLen && promptText.trim()) return { ok: false, code: 'ERROR', message: 'Google Vids 输入框未能写入文本，已中止避免空等' };
+
+  const findVidsGenBtn = () => page.eval(`(() => {
+    const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document;
+    const btn = panel.querySelector(${JSON.stringify(SEL.generateBtn)});
+    if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return null;
+    const r = btn.getBoundingClientRect();
+    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })()`);
+  const genPt = await findVidsGenBtn();
+  if (!genPt) return { ok: false, code: 'ERROR', message: 'Google Vids「生成」按钮不可点击（可能额度已耗尽或提示词未生效）' };
+  await page.clickAt(genPt.x, genPt.y);
+
+  markStep('5/6 等待 Vids 渲染出片');
+  let submitAt = Date.now();
+  let sawLoading = false;
+  let retriedSubmit = false;
+  // 轮询等待新视频在侧边栏产出（最长 5 分钟）
+  const deadline = submitAt + 5 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await sleep(3000);
+    if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已被删除或取消，立即停止等待' };
+    const elapsedSec = Math.floor((Date.now() - submitAt) / 1000);
+    if (elapsedSec > 0 && elapsedSec % 9 < 3) markStep(`5/6 等待 Vids 渲染 (${elapsedSec}s)`);
+
+    const snap = await page.eval(`((base) => {
+      const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)});
+      if (!panel) return { err: '', newVid: null, loading: false };
+      const txt = panel.innerText || '';
+      if (/額度已滿|额度已满|已達上限|已达上限|quota exceeded|limit reached|out of|還剩\s*0\s*秒|还剩\s*0\s*秒/i.test(txt)) {
+        return { quotaExhausted: true };
+      }
+      if (/無法生成|无法生成|違反|违反|政策|policy|violat|safety|something went wrong|發生錯誤|发生错误|unable to generate/i.test(txt)) {
+        return { refused: txt.slice(0, 160) };
+      }
+      const btn = panel.querySelector(${JSON.stringify(SEL.generateBtn)});
+      const loading = !!panel.querySelector('[role="progressbar"], [aria-busy="true"], .docs-material-spinner, mat-progress-spinner')
+        || /產生中|生成中|正在生成|generating|creating/i.test(txt)
+        || !!(btn && (btn.disabled || btn.getAttribute('aria-disabled') === 'true'));
+      const vids = Array.from(panel.querySelectorAll('video'));
+      for (const v of vids) {
+        const src = v.currentSrc || v.src || ((v.querySelector('source') || {}).src) || '';
+        if (src && !base.includes(src)) {
+          const r = v.getBoundingClientRect();
+          return { newVid: { src, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: r.width }, loading };
+        }
+      }
+      return { newVid: null, loading };
+    })(${JSON.stringify(baselineSrcs)})`).catch(() => ({ newVid: null, loading: false }));
+
+    if (snap.loading) sawLoading = true;
+    if (snap.quotaExhausted) return { ok: false, code: 'NO_CREDITS', message: '该 Google Vids 账号免费秒数已耗尽，自动切换池内下一账号' };
+    if (snap.refused) {
+      const isPolicy = /違反|违反|政策|policy|violat|safety/i.test(snap.refused);
+      return {
+        ok: false,
+        code: isPolicy ? 'POLICY_BLOCKED' : 'ERROR',
+        message: (isPolicy ? 'Google Vids 内容安全审核拦截：' : 'Google Vids 提示无法生成：') + snap.refused,
+      };
+    }
+
+    if (snap.newVid && snap.newVid.src) {
+      markStep('6/6 正在下载成片');
+      const outFile = path.join(dataDir, 'assets', `${shot.id}_video_${Date.now()}.mp4`);
+      // 优先直接拉取新生成视频流，秒速保存
+      const direct = await tryDirectVideoFetch(page, snap.newVid.src, outFile);
+      if (direct) return { ok: true, file: direct };
+
+      // 备选：点击该视频卡片插入空白场景，再走「檔案 -> 下載 -> MP4」官方导出
+      if (snap.newVid.w > 0) {
+        await page.clickAt(snap.newVid.x, snap.newVid.y);
+        await sleep(2500);
+      }
+      try {
+        const exported = await exportViaFileMenu(win, page, outFile);
+        return { ok: true, file: exported };
+      } catch (e) {
+        return { ok: false, code: 'ERROR', message: '下载 Google Vids MP4 失败：' + String(e.message || e) };
+      }
+    }
+
+    // 45 秒空转快败守卫
+    if (!sawLoading && Date.now() - submitAt > 45000) {
+      if (!retriedSubmit) {
+        retriedSubmit = true;
+        const retryPt = await findVidsGenBtn().catch(() => null);
+        if (retryPt) {
+          await page.clickAt(retryPt.x, retryPt.y);
+          submitAt = Date.now();
+          continue;
+        }
+      }
+      return { ok: false, code: 'ERROR', message: 'Google Vids 提交后 45 秒未进入渲染队列，已提前终止空等' };
+    }
+  }
+
+  return { ok: false, code: 'ERROR', message: '等待 Google Vids 生成视频超时（5分钟）' };
+}
+
+module.exports = {
+  platform: 'vids',
+  SEL,
+  parseVidsQuotaLabel,
+  checkSession,
+  readQuota,
+  generate,
+};

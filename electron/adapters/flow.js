@@ -1,0 +1,896 @@
+const fs = require('fs');
+const path = require('path');
+const { MuseWebPage } = require('./museWebPage');
+
+// Google Flow (https://flow.google.com) 真实网页适配器
+// 基于实测 Angular + ProseMirror DOM 选择器：
+// - 首页引导跳过: .walkthrough-dialog button.walkthrough-action-button ("Skip")
+// - 专案标签与新建: [role="tab"] ("專案"/"Projects") -> a[href^="/project/"] 或 button.projects-grid-new-project-button
+// - 额度读取: flow-header-user-icon div.header-user-button -> flow-account-panel span.credits-count & span.refresh-daily-label
+// - 关闭代理模式: flow-agent-mode-switch button.switch (确保 aria-pressed="false")
+// - 生成设置: button.settings-trigger-button -> flow-prompt-box-settings (模式: 影片/圖片, 影片類型: 影格, 顯示比例: 9:16/16:9, 生成數量: x 1)
+// - 首帧上传: flow-ingredient-bar div.frame-trigger button.empty-chip ("開始") -> flow-add-menu-popover-content button.sidebar-upload-btn -> body > input[type="file"]
+// - 提示词输入: flow-base-prompt-box div.ProseMirror[contenteditable="true"]
+// - 提交按钮: flow-generate-icon-button button.generate-icon-button[type="submit"]
+// - 结果与下载: flow-video-tile / flow-image-tile + flow-batch-info .batch-toolbar button[flowhotbarbutton] (下载按钮)
+
+const FLOW_HOME = 'https://flow.google.com/';
+
+const SEL = {
+  walkthroughBtn: '.walkthrough-dialog button.walkthrough-action-button',
+  projectLink: 'a.project-thumbnail-container[href*="/project/"], a[href*="/project/"]',
+  newProjectBtn: 'button.projects-grid-new-project-button',
+  projectPage: 'flow-project-page',
+  userBtn: 'flow-header-user-icon div.header-user-button[role="button"]',
+  accountPanel: 'flow-account-panel',
+  creditsCount: 'flow-account-panel span.credits-count, .credits-row span.credits-count',
+  refreshLabel: 'flow-account-panel span.refresh-daily-label, .credits-row span.refresh-daily-label',
+  tierBadge: 'flow-account-panel span.account-badge',
+  agentSwitch: 'flow-agent-mode-switch button.switch',
+  settingsBtn: 'button.settings-trigger-button',
+  settingsOverlay: 'flow-prompt-box-settings',
+  frameStartChip: 'flow-ingredient-bar div.frame-trigger button.empty-chip',
+  addMenuBtn: 'button.add-menu-trigger',
+  addMenuPopover: 'flow-add-menu-popover-content',
+  uploadMediaBtn: 'flow-add-menu-popover-content button.sidebar-upload-btn, button.sidebar-upload-btn',
+  addToPromptBtn: 'flow-add-menu-detail-pane button.detail-add-to-prompt-btn, button.detail-add-to-prompt-btn',
+  closeAddMenuBtn: 'flow-add-menu-popover-content button.header-close-btn',
+  promptEditor: 'flow-base-prompt-box div.ProseMirror[contenteditable="true"]',
+  generateBtn: 'flow-generate-icon-button button.generate-icon-button[type="submit"], button.generate-icon-button[type="submit"]',
+  uploadMark: 'data-cliphive-flow-upload',
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 解析 Google Flow 点数文本（如 "1,050 點 Google Flow 點數" / "50 Google Flow credits" / "180 点"） */
+function parseFlowCreditsText(countText, resetText = '', tierText = '', now = Date.now()) {
+  const s = String(countText || '').normalize('NFKC').trim();
+  const m = /(\d+(?:,\d{3})*)/.exec(s);
+  if (!m) return { credits: null, plan: tierText || 'Google Flow', resetsOn: '', readAt: now };
+  const val = Number(m[1].replace(/,/g, ''));
+  const credits = Number.isFinite(val) && val >= 0 ? val : null;
+  const rClean = String(resetText || '').replace(/^(?:重設時間|重置时间|resets?\s*(?:at|on)?)[：:\s]*/i, '').trim();
+  return {
+    plan: tierText ? `Google Flow (${tierText.trim()})` : 'Google Flow',
+    credits: credits ?? 0,
+    remainingCredits: credits,
+    resetsOn: rClean,
+    usedPercent: null,
+    additional: credits !== null ? { usedPercent: null, remainingLabel: `${credits} 点`, remainingApprox: credits, expiryLabel: rClean || '每日/周期刷新' } : null,
+    readAt: now,
+  };
+}
+
+/** 跳过首页或项目页的新手引导弹窗 */
+async function dismissWalkthrough(page) {
+  for (let i = 0; i < 3; i++) {
+    const pt = await page.eval(`(() => {
+      const btns = Array.from(document.querySelectorAll(${JSON.stringify(SEL.walkthroughBtn)}));
+      const skip = btns.find((b) => /skip|略過|跳过|got it|知道了|完成/i.test((b.innerText || '').trim())) || btns[btns.length - 1];
+      if (!skip) return null;
+      const r = skip.getBoundingClientRect();
+      return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })()`).catch(() => null);
+    if (!pt) break;
+    await page.clickAt(pt.x, pt.y);
+    await sleep(450);
+  }
+}
+
+/** 进入项目后关闭右侧 flow-agent-panel 与底部 Flow 代理开关，确保切回标准视频/图片创作栏 */
+async function switchToStandardComposer(page) {
+  for (let i = 0; i < 4; i++) {
+    const act = await page.eval(`(() => {
+      // 1. 若右侧代理聊天侧栏开着，先点它的「關閉 / Close」按钮
+      const panel = document.querySelector('flow-agent-panel');
+      if (panel && panel.getBoundingClientRect().width > 40) {
+        const closeBtn = Array.from(panel.querySelectorAll('button')).find((b) => {
+          const al = (b.getAttribute('aria-label') || b.getAttribute('mattooltip') || b.innerText || '').trim();
+          const r = b.getBoundingClientRect();
+          return r.width > 12 && r.height > 12 && /^(?:關閉|关闭|close)$/i.test(al);
+        });
+        if (closeBtn) {
+          closeBtn.scrollIntoView({ block: 'center' });
+          const r = closeBtn.getBoundingClientRect();
+          return { kind: 'close_panel', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        }
+      }
+      // 2. 若底部「Flow 代理」开关是按下的，点一下切回标准生成模式（此时才會出现「設定觸發條件」按鈕）
+      const sw = document.querySelector(${JSON.stringify(SEL.agentSwitch)})
+        || Array.from(document.querySelectorAll('button')).find((b) => /Flow\s*代理|Flow\s*agent/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
+      if (sw && sw.getAttribute('aria-pressed') === 'true') {
+        sw.scrollIntoView({ block: 'center' });
+        const r = sw.getBoundingClientRect();
+        if (r.width > 0) return { kind: 'unpress_agent', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+      // 3. 已见到标准设置触发按钮，说明切换彻底完成
+      const setBtn = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
+      if (setBtn && setBtn.getBoundingClientRect().width > 0) return { kind: 'done' };
+      return null;
+    })()`).catch(() => null);
+
+    if (!act || act.kind === 'done') return true;
+    await page.clickAt(act.x, act.y);
+    await sleep(650);
+  }
+  return true;
+}
+
+/** 确保进入 Flow 的 /project/<uuid> 创作工作区（支持「每片独立干净专案」，避免老画布堆积几十个历史卡片导致卡顿串图） */
+async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = null, preferFresh = false } = {}) {
+  const savedUrl = project && project.flowProjectUrl && /\/project\/[0-9a-f-]{8,}/i.test(project.flowProjectUrl) ? project.flowProjectUrl : '';
+  if (savedUrl) {
+    if (!page.url().startsWith(savedUrl.split('?')[0])) {
+      await page.load(savedUrl, 45000).catch(() => {});
+    }
+  } else if (preferFresh) {
+    // 品牌新短片项目：先回到 Flow 首页尝试点「新建專案」，拥有独立干净画布（失败则自动兜底进已有专案）
+    if (!/flow\.google\.com\/?(\?.*)?$/i.test(page.url())) {
+      await page.load(FLOW_HOME, 45000).catch(() => {});
+    }
+  } else if (!/flow\.google\.com|labs\.google/i.test(page.url())) {
+    await page.load(FLOW_HOME, 45000);
+  }
+  const deadline = Date.now() + timeoutMs;
+  let lastClickAt = 0;
+  let triedNewCount = 0;
+
+  while (Date.now() < deadline) {
+    const u = page.url();
+    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(u)) return 'login';
+
+    await dismissWalkthrough(page);
+
+    const st = await page.eval(`(() => {
+      const inPrj = !!document.querySelector(${JSON.stringify(SEL.projectPage)}) || /\\/project\\/[0-9a-f-]{8,}/i.test(location.pathname);
+      const hasComposer = !!document.querySelector(${JSON.stringify(SEL.promptEditor)}) || !!document.querySelector('div.ProseMirror[contenteditable="true"], textarea[placeholder], div[contenteditable="true"][role="textbox"]');
+      const hasAgentPanel = !!document.querySelector('flow-agent-panel');
+      const hasAgentSwitch = !!document.querySelector(${JSON.stringify(SEL.agentSwitch)});
+      const loginForm = document.querySelector('input[type="email"], input[type="password"], input#identifierId');
+      const signInBtn = Array.from(document.querySelectorAll('a, button')).find((b) => /^(?:sign in|登入|登录|get started|create with flow)$/i.test((b.innerText || '').trim()));
+      return {
+        inPrj: inPrj && (hasComposer || hasAgentPanel || hasAgentSwitch),
+        onHome: !inPrj && /flow\.google\.com|labs\.google/i.test(location.hostname),
+        login: !!loginForm || (!!signInBtn && !document.querySelector('flow-header-user-icon')),
+      };
+    })()`).catch(() => ({ inPrj: false, onHome: false, login: false }));
+
+    if (st.login) return 'login';
+    if (st.inPrj) {
+      await switchToStandardComposer(page);
+      if (project && /\/project\/[0-9a-f-]{8,}/i.test(page.url())) {
+        project.flowProjectUrl = page.url().split('?')[0];
+      }
+      return 'ready';
+    }
+
+    if (st.onHome && Date.now() - lastClickAt > 3500) {
+      // 首页的「專案」标签和「新增專案」按钮需要真实鼠标点击（Angular Material 常忽略合成 el.click()）；新短片优先点一次「新增專案」，若未跳转则立刻兜底进已有专案！
+      const navRes = await page.eval(`((wantFresh, triedNew) => {
+        const ptOf = (el) => {
+          if (!el) return null;
+          el.scrollIntoView({ block: 'center' });
+          const r = el.getBoundingClientRect();
+          return r.width > 4 && r.height > 4 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+        };
+        const findNew = () => {
+          const newBtn = document.querySelector(${JSON.stringify(SEL.newProjectBtn)})
+            || Array.from(document.querySelectorAll('button')).find((b) => /(?:新增專案|新建專案|新建项目|new\s*project|\+\s*專案)/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+          if (newBtn && !newBtn.disabled) {
+            const p = ptOf(newBtn);
+            if (p) return { kind: 'new', ...p };
+          }
+          return null;
+        };
+        if (wantFresh && triedNew < 1) {
+          const nw = findNew();
+          if (nw) return nw;
+        }
+        const link = document.querySelector(${JSON.stringify(SEL.projectLink)});
+        if (link && link.getAttribute('href')) {
+          const p = ptOf(link);
+          return { kind: 'link', href: link.href || '', ...(p || {}) };
+        }
+        const tabs = Array.from(document.querySelectorAll('[role="tab"], button'));
+        const prjTab = tabs.find((t) => /^(?:grid_view\s*)?(?:專案|专案|项目|projects?)$/i.test((t.innerText || '').trim()));
+        if (prjTab && prjTab.getAttribute('aria-selected') !== 'true') {
+          const p = ptOf(prjTab);
+          if (p) return { kind: 'tab', ...p };
+        }
+        const nwFallback = findNew();
+        if (nwFallback) return nwFallback;
+        return null;
+      })(${JSON.stringify(!!preferFresh)}, ${triedNewCount})`).catch(() => null);
+
+      if (navRes) {
+        if (navRes.kind === 'new') triedNewCount++;
+        if (navRes.x && navRes.y) {
+          await page.clickAt(navRes.x, navRes.y).catch(() => {});
+        }
+        if (navRes.kind === 'link' || navRes.kind === 'new') {
+          lastClickAt = Date.now();
+          await sleep(2200);
+          // 若点击 <a> 后路由还没切走，兜底直接用 href 跳转进入项目工作区
+          if (navRes.kind === 'link' && navRes.href && !/\/project\//i.test(page.url())) {
+            await page.load(navRes.href, 30000).catch(() => {});
+          }
+        } else {
+          await sleep(1200);
+        }
+        continue;
+      }
+    }
+    await sleep(800);
+  }
+  return 'timeout';
+}
+
+async function checkSession(win) {
+  const page = new MuseWebPage(win.webContents);
+  const st = await ensureInProjectWorkspace(page, 30000);
+  return { loggedIn: st === 'ready' };
+}
+
+/** 读取 Google Flow 账户剩余点数（首页与项目页右上角均有 flow-header-user-icon，无需强等进子项目！） */
+async function readQuota(win) {
+  const page = new MuseWebPage(win.webContents);
+  if (!/flow\.google\.com|labs\.google/i.test(page.url())) {
+    await page.load(FLOW_HOME, 45000);
+  }
+  const waitEnd = Date.now() + 28000;
+  let pt = null;
+  while (Date.now() < waitEnd) {
+    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(page.url())) throw new Error('LOGIN_EXPIRED');
+    await dismissWalkthrough(page);
+    const probe = await page.eval(`(() => {
+      const b = document.querySelector(${JSON.stringify(SEL.userBtn)})
+        || document.querySelector('button[aria-label*="Google 帳戶"], button[aria-label*="Google 账号"], button[aria-label*="Google Account" i]');
+      if (b) {
+        const r = b.getBoundingClientRect();
+        if (r.width > 0) return { ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+      const loginForm = document.querySelector('input[type="email"], input[type="password"], input#identifierId');
+      return { ok: false, login: !!loginForm };
+    })()`).catch(() => ({ ok: false, login: false }));
+    if (probe.login) throw new Error('LOGIN_EXPIRED');
+    if (probe.ok) { pt = probe; break; }
+    await sleep(700);
+  }
+  if (!pt) throw new Error('Google Flow 页面加载超时（未找到右上角账户图标）');
+
+  try {
+    await page.clickAt(pt.x, pt.y);
+
+    const end = Date.now() + 8000;
+    while (Date.now() < end) {
+      await sleep(350);
+      const raw = await page.eval(`(() => {
+        const c = document.querySelector(${JSON.stringify(SEL.creditsCount)});
+        if (!c) return null;
+        const r = document.querySelector(${JSON.stringify(SEL.refreshLabel)});
+        const t = document.querySelector(${JSON.stringify(SEL.tierBadge)});
+        return {
+          countText: (c.innerText || '').trim(),
+          resetText: r ? (r.innerText || '').trim() : '',
+          tierText: t ? (t.innerText || '').trim() : '',
+        };
+      })()`).catch(() => null);
+      if (raw && raw.countText) {
+        const parsed = parseFlowCreditsText(raw.countText, raw.resetText, raw.tierText);
+        if (parsed.remainingCredits !== null) return parsed;
+      }
+    }
+    throw new Error('未能从账户面板读取到 Google Flow 点数');
+  } finally {
+    await page.pressEscape().catch(() => {});
+    await page.eval(`(() => { const b = document.querySelector('.cdk-overlay-backdrop'); if (b) b.click(); })()`).catch(() => {});
+  }
+}
+
+/** 配置 Flow 生成设置：图片/影片模式、影格(Frames)首帧模式、9:16/16:9 画幅、固定 x 1 省积分 */
+async function configureFlowSettings(page, { stage, hasImage, aspectRatio = '9:16' }) {
+  const pt = await page.eval(`(() => {
+    const b = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
+    if (!b) return null;
+    b.scrollIntoView({ block: 'center' });
+    const r = b.getBoundingClientRect();
+    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })()`).catch(() => null);
+  if (!pt) return;
+  await page.clickAt(pt.x, pt.y);
+  await sleep(550);
+
+  const clickRadio = async (reSource) => {
+    const p = await page.eval(`((reStr) => {
+      const ov = document.querySelector(${JSON.stringify(SEL.settingsOverlay)}) || document;
+      const re = new RegExp(reStr, 'i');
+      const radios = Array.from(ov.querySelectorAll('button[role="radio"], mat-button-toggle button, [role="radio"]'));
+      const btn = radios.find((b) => {
+        const labelEl = b.querySelector('.toggle-text, .mdc-button__label');
+        const txt = (labelEl ? labelEl.innerText : b.innerText || '').trim();
+        const aria = (b.getAttribute('aria-label') || '').trim();
+        return re.test(txt) || (aria && re.test(aria));
+      });
+      if (!btn || btn.getAttribute('aria-checked') === 'true') return null;
+      btn.scrollIntoView({ block: 'center' });
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })(${JSON.stringify(reSource)})`).catch(() => null);
+    if (p) {
+      await page.clickAt(p.x, p.y);
+      await sleep(480);
+    }
+  };
+
+  // 1. 切换「影片 / 圖片」（精准匹配 .toggle-text，避免 Material 图标词 videocam/image 干扰）
+  await clickRadio(stage === 'image' ? '^(?:圖片|图片|image)$' : '^(?:影片|视频|video)$');
+  // 2. 视频模式下：有首帧图选「影格 / Frames」
+  if (stage === 'video' && hasImage) {
+    await clickRadio('(?:影格|帧|frames)');
+  }
+  // 3. 画幅比例 9:16 vs 16:9
+  await clickRadio(aspectRatio === '9:16' ? '9:16' : '16:9');
+  // 4. 生成数量强制设为 x 1（修复末尾空格导致匹配失败的 bug，直接省一半点数！）
+  await clickRadio('^x\\s*1$');
+
+  // 安全关闭设置浮层（用 Escape + backdrop，不点可能位移的旧坐标）
+  await page.pressEscape().catch(() => {});
+  await sleep(300);
+  await page.eval(`(() => {
+    if (document.querySelector(${JSON.stringify(SEL.settingsOverlay)})) {
+      const b = document.querySelector('.cdk-overlay-backdrop');
+      if (b) b.click();
+    }
+  })()`).catch(() => {});
+  await sleep(300);
+}
+
+/** 清理 Flow 底部提示词栏上残留的上一单首/尾帧缩略图（防止纯文生视频误带上个项目的图，或新首帧找不到空槽位！） */
+async function clearExistingFrames(page) {
+  for (let i = 0; i < 4; i++) {
+    const rmPt = await page.eval(`(() => {
+      const bar = document.querySelector('flow-ingredient-bar');
+      if (!bar) return null;
+      const btns = Array.from(bar.querySelectorAll('button')).filter((b) => {
+        if (b.classList.contains('empty-chip')) return false;
+        const txt = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('mattooltip') || '') + ' ' + (b.innerText || '')).trim();
+        return /(?:移除|刪除|删除|清除|remove|delete|clear|close|cancel)/i.test(txt);
+      });
+      const btn = btns[0];
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      btn.click();
+      return { nativeClicked: true };
+    })()`).catch(() => null);
+    if (!rmPt) break;
+    if (!rmPt.nativeClicked) await page.clickAt(rmPt.x, rmPt.y);
+    await sleep(300);
+  }
+}
+
+/** 在 Flow「影格」模式下点击「開始」首帧槽位并静默上传本地图片 */
+async function uploadFirstFrame(page, imagePath) {
+  const startPt = await page.eval(`(() => {
+    const chips = Array.from(document.querySelectorAll(${JSON.stringify(SEL.frameStartChip)}));
+    const btn = chips[0] || document.querySelector(${JSON.stringify(SEL.addMenuBtn)});
+    if (!btn) return null;
+    btn.scrollIntoView({ block: 'center' });
+    const r = btn.getBoundingClientRect();
+    return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  })()`).catch(() => null);
+  if (!startPt) throw new Error('未找到 Google Flow 首帧「開始」上传槽位');
+  await page.clickAt(startPt.x, startPt.y);
+
+  // 等待素材浮层出现并记录上传前已有的素材基线（防止抢点老图的「新增至提示詞」！）
+  let uploadBtnPt = null;
+  const end1 = Date.now() + 6000;
+  while (Date.now() < end1) {
+    await sleep(300);
+    uploadBtnPt = await page.eval(`(() => {
+      const b = document.querySelector(${JSON.stringify(SEL.uploadMediaBtn)});
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })()`).catch(() => null);
+    if (uploadBtnPt) break;
+  }
+  if (!uploadBtnPt) throw new Error('未找到 Google Flow「上傳媒體」按钮');
+
+  const beforeSnap = await page.eval(`(() => {
+    const imgs = Array.from(document.querySelectorAll('flow-add-menu-popover-content img')).map((i) => i.src || '').filter(Boolean);
+    const bar = document.querySelector('flow-ingredient-bar, flow-base-prompt-box');
+    const barThumbs = bar ? bar.querySelectorAll('img, flow-ingredient-chip').length : 0;
+    return { firstSrc: imgs[0] || '', count: imgs.length, barThumbs };
+  })()`).catch(() => ({ firstSrc: '', count: 0, barThumbs: 0 }));
+
+  // 优先用 CDP FileChooser 静默拦截并注入图片（绝不弹出 Windows「打开」文件窗口！）
+  const injectedViaChooser = await page.uploadViaFileChooser(
+    () => page.clickAt(uploadBtnPt.x, uploadBtnPt.y),
+    [imagePath],
+    5000
+  );
+
+  if (!injectedViaChooser) {
+    let marked = false;
+    const end2 = Date.now() + 4000;
+    while (Date.now() < end2) {
+      await sleep(250);
+      marked = await page.eval(`(() => {
+        document.querySelectorAll('[${SEL.uploadMark}]').forEach((e) => e.removeAttribute('${SEL.uploadMark}'));
+        const inputs = Array.from(document.querySelectorAll('body > input[type="file"], input[type="file"]'));
+        const inp = inputs[inputs.length - 1];
+        if (!inp) return false;
+        inp.setAttribute('${SEL.uploadMark}', '1');
+        return true;
+      })()`).catch(() => false);
+      if (marked) break;
+    }
+    if (!marked) throw new Error('未检测到挂载的 input[type="file"]');
+    const ok = await page.setFiles(`[${SEL.uploadMark}="1"]`, [imagePath]);
+    if (!ok) throw new Error('CDP 注入首帧图片失败');
+  }
+
+  // 等待新图真正上传完成并附着到首帧槽（必须确认新图已出现或裁剪确认完成，绝不抢点老图的「新增至提示詞」！）
+  const uploadStartedAt = Date.now();
+  const end3 = uploadStartedAt + 35000;
+  let clickedAddNew = false;
+  while (Date.now() < end3) {
+    await sleep(700);
+    const elapsed = Date.now() - uploadStartedAt;
+    const st = await page.eval(`((prev, elapsedMs, alreadyAdded) => {
+      // 1. 优先处理裁剪确认弹窗（Save / Crop & Save / 儲存 / 確認）
+      const cropBtn = Array.from(document.querySelectorAll('mat-dialog-container button, [role="dialog"] button')).find((b) => {
+        const t = (b.innerText || '').trim();
+        return !b.disabled && /^(?:save|crop|crop\s*&\s*save|儲存|保存|確認|确认|套用|完成)$/i.test(t);
+      });
+      if (cropBtn) {
+        const r = cropBtn.getBoundingClientRect();
+        if (r.width > 0) return { action: 'click_crop', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+      // 2. 检查首帧槽是否已经挂上新的缩略图（数量增加或 empty-chip 减少）
+      const bar = document.querySelector('flow-ingredient-bar, flow-base-prompt-box');
+      const curThumbs = bar ? bar.querySelectorAll('img, flow-ingredient-chip').length : 0;
+      const emptyChips = bar ? bar.querySelectorAll('button.empty-chip').length : 2;
+      const popOpen = !!document.querySelector(${JSON.stringify(SEL.addMenuPopover)});
+      const hasNewThumb = curThumbs > prev.barThumbs || (emptyChips < 2 && curThumbs > 0);
+      if (hasNewThumb && !popOpen) return { action: 'done' };
+      if (hasNewThumb && popOpen) return { action: 'close' };
+
+      // 3. 若浮层仍开着，确认列表里已经出现新上传的图片（或已切到「上傳的項目」且加载完），再点「新增至提示詞」
+      if (popOpen && !alreadyAdded) {
+        const uploading = !!document.querySelector('flow-add-menu-popover-content mat-progress-spinner, flow-add-menu-popover-content mat-progress-bar, flow-add-menu-popover-content [role="progressbar"]');
+        if (uploading) return { action: 'wait' };
+        const imgs = Array.from(document.querySelectorAll('flow-add-menu-popover-content img')).map((i) => i.src || '').filter(Boolean);
+        const listChanged = imgs.length > prev.count || (imgs[0] && imgs[0] !== prev.firstSrc);
+        if (listChanged && elapsedMs > 1800) {
+          const addBtn = document.querySelector(${JSON.stringify(SEL.addToPromptBtn)});
+          if (addBtn && !addBtn.disabled) {
+            const r = addBtn.getBoundingClientRect();
+            if (r.width > 0) return { action: 'click_add', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          }
+        }
+      }
+      return { action: 'wait' };
+    })(${JSON.stringify(beforeSnap)}, ${elapsed}, ${clickedAddNew})`).catch(() => ({ action: 'wait' }));
+
+    if (st.action === 'done') return true;
+    if (st.action === 'click_crop') {
+      await page.clickAt(st.x, st.y);
+      await sleep(900);
+    } else if (st.action === 'click_add') {
+      clickedAddNew = true;
+      await page.clickAt(st.x, st.y);
+      await sleep(900);
+    } else if (st.action === 'close') {
+      await page.eval(`(() => {
+        const c = document.querySelector(${JSON.stringify(SEL.closeAddMenuBtn)}) || document.querySelector('.cdk-overlay-backdrop');
+        if (c) c.click();
+      })()`).catch(() => {});
+      await sleep(300);
+      return true;
+    }
+  }
+  await page.pressEscape().catch(() => {});
+  await page.eval(`(() => { const b = document.querySelector('.cdk-overlay-backdrop'); if (b) b.click(); })()`).catch(() => {});
+  return true;
+}
+
+/** 点击最新批次/卡片的下载按钮并通过 Electron will-download 拦截保存（4重兜底：滚顶悬停 → 批次工具栏下載/原生click → 卡片「更多選項」菜單下載 → 二级清晰度菜单） */
+async function downloadNewestTile(win, page, stage, destFile) {
+  fs.mkdirSync(path.dirname(destFile), { recursive: true });
+  const ses = win.webContents.session;
+
+  return new Promise(async (resolve, reject) => {
+    let settled = false;
+    let downloadStarted = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      // 延迟 3 秒再卸监听，顺手把 Flow 批次连发的多余第 2 个下载静默取消掉，绝不弹 Windows「保存」框
+      setTimeout(() => { try { ses.removeListener('will-download', onDownload); } catch { /* ignore */ } }, 3000);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Google Flow 下载文件超时'));
+    }, 120000);
+
+    function onDownload(_event, item) {
+      // 若已被另一条有效下载认领，不抢占；若当前已完成，取消 Flow 连发的多余下载
+      if (item.getSavePath && item.getSavePath()) return;
+      if (downloadStarted || settled) {
+        try { item.cancel(); } catch { /* ignore */ }
+        return;
+      }
+      downloadStarted = true;
+      item.setSavePath(destFile);
+      item.once('done', (_e, state) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const actual = (item.getSavePath && item.getSavePath()) || destFile;
+        if (state === 'completed' && fs.existsSync(actual)) resolve(actual);
+        else reject(new Error('下载中断：' + state));
+      });
+    }
+    ses.on('will-download', onDownload);
+
+    const pickDownloadMenuItem = async () => {
+      for (let i = 0; i < 4 && !settled && !downloadStarted; i++) {
+        await sleep(450);
+        const menuPt = await page.eval(`(() => {
+          const items = Array.from(document.querySelectorAll('.mat-mdc-menu-panel [role="menuitem"], .cdk-overlay-pane [role="menuitem"]')).filter((e) => {
+            const r = e.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          if (!items.length) return null;
+          // 优先匹配清晰度子项（1080p / 720p / 原始 / MP4），其次匹配「下載 / Download」菜单项
+          const best = items.find((e) => /1080|720|original|原圖|原始|mp4|影片/i.test(e.innerText || ''))
+            || items.find((e) => /下載|下载|download/i.test(e.innerText || ''));
+          if (!best) return null;
+          const r = best.getBoundingClientRect();
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        })()`).catch(() => null);
+        if (menuPt) {
+          await page.clickAt(menuPt.x, menuPt.y);
+          await sleep(600);
+        } else {
+          break;
+        }
+      }
+    };
+
+    try {
+      // 1. 滚动媒体列表到最顶部，并悬停在最新的视频/图片卡片上以唤醒悬停工具栏
+      const hoverPt = await page.eval(`((wantVideo) => {
+        const vp = document.querySelector('cdk-virtual-scroll-viewport.tiles-container');
+        if (vp) vp.scrollTop = 0;
+        const top = document.querySelector('.batch-container') || document;
+        const tile = top.querySelector(wantVideo ? 'flow-video-tile, flow-grid-tile-container' : 'flow-image-tile, flow-grid-tile-container') || top;
+        if (tile && tile.scrollIntoView) tile.scrollIntoView({ block: 'center' });
+        const r = tile.getBoundingClientRect ? tile.getBoundingClientRect() : { width: 0 };
+        return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+      })(${JSON.stringify(stage === 'video')})`).catch(() => null);
+      if (hoverPt) {
+        await page.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hoverPt.x, y: hoverPt.y }).catch(() => {});
+        await sleep(500);
+      }
+
+      // 2. 尝试点击最新批次/卡片里的「下載 / Download」按钮（坐标点击或原生 .click() 兜底）
+      const dlRes = await page.eval(`(() => {
+        const batches = Array.from(document.querySelectorAll('.batch-container'));
+        const top = batches[0] || document;
+        const findBtn = (root) => {
+          const direct = root.querySelector(
+            'button[aria-label*="下載"], button[aria-label*="下载"], button[aria-label*="Download" i], ' +
+            'flow-batch-info .batch-toolbar button[flowhotbarbutton]'
+          );
+          if (direct) return direct;
+          return Array.from(root.querySelectorAll('button')).find((b) => {
+            const txt = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('mattooltip') || '') + ' ' + (b.innerText || '')).trim();
+            return /(?:下載|下载|download)/i.test(txt);
+          }) || null;
+        };
+        const btn = findBtn(top) || findBtn(document);
+        if (!btn) return { found: false };
+        btn.scrollIntoView({ block: 'center' });
+        const r = btn.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        }
+        // 按钮在 DOM 中但悬停样式隐藏了宽高，直接原生触发 click()！
+        btn.click();
+        return { found: true, nativeClicked: true };
+      })()`).catch(() => ({ found: false }));
+
+      if (dlRes.found) {
+        if (!dlRes.nativeClicked) await page.clickAt(dlRes.x, dlRes.y);
+        await pickDownloadMenuItem();
+      }
+
+      // 3. 兜底路径：若上面还没触发下载，悬停卡片点「更多選項 (⋮)」菜单 → 点里面的「下載」
+      if (!settled && !downloadStarted) {
+        if (hoverPt) {
+          await page.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hoverPt.x, y: hoverPt.y }).catch(() => {});
+          await sleep(450);
+        }
+        const morePt = await page.eval(`(() => {
+          const top = document.querySelector('.batch-container') || document;
+          const tile = top.querySelector('flow-grid-tile-container') || top;
+          const btn = tile.querySelector('button[aria-label*="更多選項"], button[aria-label*="更多选项"], button[aria-label*="More options" i]')
+            || Array.from(tile.querySelectorAll('button')).find((b) => /more_vert|更多/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')));
+          if (!btn) return null;
+          btn.scrollIntoView({ block: 'center' });
+          const r = btn.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          btn.click();
+          return { nativeClicked: true };
+        })()`).catch(() => null);
+        if (morePt) {
+          if (!morePt.nativeClicked) await page.clickAt(morePt.x, morePt.y);
+          await pickDownloadMenuItem();
+        }
+      }
+
+      // 4. 最终检查：若 4 秒内仍未触发任何下载，才抛出明确错误
+      const waitStart = Date.now();
+      while (!settled && !downloadStarted && Date.now() - waitStart < 4500) {
+        await sleep(350);
+      }
+      if (!settled && !downloadStarted) {
+        throw new Error('已找到最新生成卡片，但未能触发 Google Flow 下载事件（建议打开 Flow 窗口查看视频已生成）');
+      }
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(e);
+      }
+    }
+  });
+}
+
+async function generate({ win, account, project = null, stage, shot, dataDir, aspectRatio = '9:16', onStep = () => {}, isCancelled = () => false }) {
+  const page = new MuseWebPage(win.webContents);
+  const markStep = (stepText) => {
+    try { onStep(stepText); } catch { /* ignore */ }
+  };
+
+  const wantFreshProject = Boolean(project && !project.flowProjectUrl);
+  markStep(wantFreshProject ? '1/6 创建独立干净专案' : '1/6 进入项目工作区');
+  const st = await ensureInProjectWorkspace(page, 45000, { project, preferFresh: wantFreshProject });
+  if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
+  if (st === 'login') return { ok: false, code: 'LOGIN_EXPIRED', message: 'Google Flow 登录态已失效，请重新登录' };
+  if (st !== 'ready') return { ok: false, code: 'ERROR', message: 'Google Flow 创作工作区加载超时（仍停留在首页，未进入 /project/ 工作区）' };
+
+  markStep('2/6 配置影片/画幅/x1');
+  const hasImage = !!(shot.sourceImage && fs.existsSync(shot.sourceImage));
+  await configureFlowSettings(page, { stage, hasImage, aspectRatio });
+  // 清理上一段残留的首/尾帧槽位，避免串图（如上个项目的小羊残留到圣诞老人新片里！）
+  await clearExistingFrames(page);
+
+  if (hasImage && stage === 'video') {
+    markStep('3/6 静默上传首帧原图');
+    try {
+      await uploadFirstFrame(page, shot.sourceImage);
+    } catch (e) {
+      return { ok: false, code: 'ERROR', message: 'Google Flow 首帧图上传失败：' + String(e.message || e) };
+    }
+  }
+
+  // 记录提交前页面上所有旧视频/旧图的黑名单基线（使用与轮询完全一致的选择器，绝不把旧项目里已有的视频当成新片误下载！）
+  const baseline = await page.eval(`(() => {
+    const vp = document.querySelector('cdk-virtual-scroll-viewport.tiles-container');
+    if (vp) vp.scrollTop = 0;
+    const labels = [];
+    const srcs = [];
+    for (const c of document.querySelectorAll('flow-grid-tile-container')) {
+      const lb = (c.getAttribute('aria-label') || '').trim();
+      if (lb) labels.push(lb);
+    }
+    for (const t of document.querySelectorAll('flow-video-tile, flow-image-tile')) {
+      const img = t.querySelector('img.thumbnail, img.fluid-media, img');
+      const vid = t.querySelector('video');
+      const s = (img && img.src) || (vid && (vid.currentSrc || vid.src)) || '';
+      if (s) srcs.push(s);
+    }
+    return { labels, srcs, batchCount: document.querySelectorAll('.batch-container').length };
+  })()`).catch(() => ({ labels: [], srcs: [], batchCount: 0 }));
+
+  markStep('4/6 写入提示词并提交');
+  // 聚焦 ProseMirror 输入框并清空旧文本（严禁碰 innerHTML，避免触发 Google Flow 的 TrustedHTML 安全拦截！）
+  const editorPt = await page.eval(`(() => {
+    try {
+      const ed = document.querySelector(${JSON.stringify(SEL.promptEditor)})
+        || document.querySelector('div.ProseMirror[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
+      if (!ed) return null;
+      ed.scrollIntoView({ block: 'center' });
+      ed.focus();
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(ed);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      try { document.execCommand('delete', false); } catch {}
+      const r = ed.getBoundingClientRect();
+      return r.width > 0 ? { x: Math.round(r.left + Math.min(60, r.width / 2)), y: Math.round(r.top + r.height / 2) } : null;
+    } catch (e) {
+      return { err: String(e && e.message || e) };
+    }
+  })()`);
+  if (!editorPt || editorPt.err) return { ok: false, code: 'ERROR', message: editorPt?.err ? `聚焦 Flow 输入框失败：${editorPt.err}` : '未找到 Google Flow 底部提示词输入框' };
+  await page.clickAt(editorPt.x, editorPt.y);
+  await sleep(200);
+  const promptText = stage === 'image' ? (shot.imagePrompt || shot.videoPrompt || '') : (shot.videoPrompt || shot.voiceover || '');
+  await page.insertText(promptText);
+  await sleep(450);
+  // 校验 ProseMirror 是否真正写入文本，防止偶发失焦导致点生成按钮无效或提交空词
+  const insertedLen = await page.eval(`((txt) => {
+    const ed = document.querySelector(${JSON.stringify(SEL.promptEditor)})
+      || document.querySelector('div.ProseMirror[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
+    if (!ed) return 0;
+    const cur = (ed.innerText || '').trim();
+    if (cur.length > 0) return cur.length;
+    ed.focus();
+    try { document.execCommand('insertText', false, txt); } catch {}
+    return (ed.innerText || '').trim().length;
+  })(${JSON.stringify(promptText)})`).catch(() => 0);
+  if (!insertedLen && promptText.trim()) {
+    return { ok: false, code: 'ERROR', message: 'Google Flow 提示词输入框未能写入文本，已中止避免空等' };
+  }
+  await sleep(300);
+
+  // 点击「開始生成」按钮
+  const findGenBtn = () => page.eval(`(() => {
+    try {
+      const btn = document.querySelector(${JSON.stringify(SEL.generateBtn)})
+        || Array.from(document.querySelectorAll('button')).find((b) => /開始生成|开始生成|generate/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
+      if (!btn || btn.disabled || btn.classList.contains('mat-mdc-button-disabled')) return null;
+      btn.scrollIntoView({ block: 'center' });
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    } catch (e) {
+      return { err: String(e && e.message || e) };
+    }
+  })()`);
+  const genPt = await findGenBtn();
+  if (!genPt || genPt.err) return { ok: false, code: 'ERROR', message: genPt?.err ? `点击生成按钮失败：${genPt.err}` : 'Google Flow「開始生成」按钮不可点击（可能点数不足或提示词未写入）' };
+  await page.clickAt(genPt.x, genPt.y);
+
+  markStep('5/6 等待 Flow 渲染出片');
+  let submitAt = Date.now();
+  let sawLoading = false;
+  let retriedSubmit = false;
+  // 轮询等待顶部新批次生成完毕（视频最长 5 分钟，图片 2 分钟）
+  const timeoutMs = stage === 'video' ? 5 * 60 * 1000 : 2 * 60 * 1000;
+  const deadline = submitAt + timeoutMs;
+
+  while (Date.now() < deadline) {
+    await sleep(3000);
+    if (isCancelled()) {
+      return { ok: false, code: 'CANCELLED', message: '任务已被删除或取消，立即停止等待' };
+    }
+    // 防空等守卫：若页面意外跳回首页或登录页，立刻退出不白等 5 分钟！
+    const curUrl = page.url();
+    if (!curUrl) {
+      return { ok: false, code: 'ERROR', message: 'Google Flow 窗口已关闭' };
+    }
+    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(curUrl)) {
+      return { ok: false, code: 'LOGIN_EXPIRED', message: 'Google Flow 等待期间登录态失效，请重新登录' };
+    }
+    if (!/\/project\//i.test(curUrl)) {
+      return { ok: false, code: 'ERROR', message: `Google Flow 意外离开项目页（当前位于 ${curUrl}），已中止空等并重拍` };
+    }
+
+    const snap = await page.eval(`((base, wantVideo) => {
+      const vp = document.querySelector('cdk-virtual-scroll-viewport.tiles-container');
+      if (vp) vp.scrollTop = 0;
+      const bodyTxt = document.body ? document.body.innerText.slice(0, 4000) : '';
+      if (/not enough credits|out of credits|點數不足|点数不足|額度不足/i.test(bodyTxt)) {
+        return { noCredits: true };
+      }
+      // 1. 捕获平台 toast / alert 报错（如内容政策拦截、频控限流、生成失败）
+      const alerts = Array.from(document.querySelectorAll('mat-snack-bar-container, simple-snack-bar, [role="alert"], .mdc-snackbar__label'))
+        .map((e) => (e.innerText || '').trim())
+        .filter(Boolean);
+      const alertErr = alerts.find((t) => /(?:無法生成|无法生成|失敗|失败|錯誤|错误|違反|违反|政策|上限|太多|頻繁|频繁|policy|violat|failed|error|something went wrong|unable to generate|try again|too many|rate limit)/i.test(t)) || '';
+
+      const ed = document.querySelector(${JSON.stringify(SEL.promptEditor)})
+        || document.querySelector('div.ProseMirror[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
+      const editorHasText = !!(ed && (ed.innerText || '').trim().length > 8);
+
+      const batches = document.querySelectorAll('.batch-container');
+      const top = batches[0] || null;
+      const batchGrew = batches.length > base.batchCount;
+      const topTxt = top ? (top.innerText || '').slice(0, 800) : '';
+      const anySpinner = !!(top && top.querySelector('mat-progress-spinner, mat-progress-bar, [role="progressbar"]'))
+        || /\b\d{1,2}%\b/.test(topTxt)
+        || !!document.querySelector('flow-project-page mat-progress-spinner, flow-project-page [role="progressbar"]');
+
+      // 2. 检测顶部新批次是否已直接变成「重試 / Failed」失败态（绝不再傻等 5 分钟！）
+      const retryBtn = top && Array.from(top.querySelectorAll('button')).find((b) => /^(?:重試|重试|retry|try again)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+      const topFailed = !anySpinner && (batchGrew || !editorHasText) && (
+        !!retryBtn || /(?:無法生成|无法生成|生成失敗|生成失败|couldn't generate|failed to generate|violates?.*polic)/i.test(topTxt)
+      );
+
+      if (alertErr) return { flowError: alertErr, loading: anySpinner, editorHasText };
+      if (topFailed) {
+        const reason = topTxt.replace(/\s+/g, ' ').slice(0, 140);
+        return { flowError: reason || '平台卡片显示生成失败/需重试', loading: false, editorHasText };
+      }
+
+      if (!top) return { ready: false, loading: anySpinner, editorHasText };
+      const tile = top.querySelector('flow-grid-tile-container');
+      const mediaTile = top.querySelector(wantVideo ? 'flow-video-tile' : 'flow-image-tile');
+      if (!mediaTile) return { ready: false, loading: anySpinner, editorHasText };
+      const img = mediaTile.querySelector('img.thumbnail, img.fluid-media, img');
+      const vid = mediaTile.querySelector('video');
+      const curSrc = (img && img.src) || (vid && (vid.currentSrc || vid.src)) || '';
+      const curLabel = tile ? (tile.getAttribute('aria-label') || '').trim() : '';
+      // 严禁把提交前就已经在页面里的旧视频/旧图误判为新成片！
+      if (curSrc && base.srcs.includes(curSrc)) return { ready: false, loading: anySpinner, editorHasText };
+      if (!curSrc && curLabel && base.labels.includes(curLabel)) return { ready: false, loading: anySpinner, editorHasText };
+      if (curLabel && base.labels.includes(curLabel) && !batchGrew) return { ready: false, loading: anySpinner, editorHasText };
+
+      const dlBtn = top.querySelector('button[aria-label="下載"], button[aria-label="下载"], button[aria-label="Download"], flow-batch-info .batch-toolbar button[flowhotbarbutton]');
+      const mediaLoaded = (img && img.complete && img.naturalWidth > 32) || (vid && (vid.readyState >= 1 || vid.videoWidth > 32));
+      return { ready: !anySpinner && !!mediaLoaded && !!dlBtn && !dlBtn.disabled, loading: anySpinner, editorHasText, batchGrew };
+    })(${JSON.stringify(baseline)}, ${JSON.stringify(stage === 'video')})`).catch(() => ({ ready: false, loading: false, editorHasText: false }));
+
+    if (snap.noCredits) {
+      return { ok: false, code: 'NO_CREDITS', message: '该 Google Flow 账号点数不足，自动切换本池下一账号' };
+    }
+    if (snap.loading || snap.batchGrew) sawLoading = true;
+    const elapsedSec = Math.floor((Date.now() - submitAt) / 1000);
+    if (elapsedSec > 0 && elapsedSec % 9 < 3) {
+      markStep(`5/6 等待 Flow 渲染 (${elapsedSec}s)`);
+    }
+    if (snap.flowError) {
+      const isPolicy = /(?:政策|違反|违反|安全|敏感|違規|违规|policy|violat|safety|guideline|prohibited|inappropriate|blocked)/i.test(snap.flowError);
+      return {
+        ok: false,
+        code: isPolicy ? 'POLICY_BLOCKED' : 'ERROR',
+        message: isPolicy ? `Google Flow 内容安全审核拦截：${snap.flowError}` : `Google Flow 拒绝或生成失败：${snap.flowError}`,
+      };
+    }
+    // 真实视频渲染至少需要 12 秒，避免刚提交瞬间误判项目顶部已有老卡片
+    if (snap.ready && (stage !== 'video' || Date.now() - submitAt >= 12000)) {
+      markStep('6/6 正在下载成片');
+      const ext = stage === 'video' ? '.mp4' : '.png';
+      const outFile = path.join(dataDir, 'assets', `${shot.id}_${stage}_${Date.now()}${ext}`);
+      try {
+        const saved = await downloadNewestTile(win, page, stage, outFile);
+        return { ok: true, file: saved };
+      } catch (e) {
+        return { ok: false, code: 'ERROR', message: '下载 Google Flow 产物失败：' + String(e.message || e) };
+      }
+    }
+    // 40 秒空转快败守卫：提交后 40 秒内既没出现进度条、也没新增批次、也没出片，绝不傻等 5 分钟！
+    if (!sawLoading && Date.now() - submitAt > 40000) {
+      if (snap.editorHasText && !retriedSubmit) {
+        retriedSubmit = true;
+        const retryPt = await findGenBtn().catch(() => null);
+        if (retryPt && !retryPt.err) {
+          await page.clickAt(retryPt.x, retryPt.y);
+          submitAt = Date.now();
+          continue;
+        }
+      }
+      return { ok: false, code: 'ERROR', message: 'Google Flow 提交后 40 秒未进入渲染状态（可能触发平台内容审核/频控或首帧未就绪），已提前终止空等' };
+    }
+  }
+
+  return { ok: false, code: 'ERROR', message: '等待 Google Flow 生成超时' };
+}
+
+module.exports = {
+  platform: 'flow',
+  SEL,
+  parseFlowCreditsText,
+  checkSession,
+  readQuota,
+  generate,
+};

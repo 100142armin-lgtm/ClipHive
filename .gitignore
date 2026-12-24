@@ -1,0 +1,19 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+release/
+
+# Local debug / shortcuts / OS clutter
+debug/
+*.lnk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & local env / secrets
+*.log
+npm-debug.log*
+.env
+.env.*
+state.json
+*.tmp

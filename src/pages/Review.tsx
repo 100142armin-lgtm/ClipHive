@@ -1,0 +1,429 @@
+import { memo, useState } from 'react';
+import type { AppState, Project, Shot } from '../types';
+
+const fileUrl = (p: string) => 'file:///' + p.replace(/\\/g, '/');
+const isVideoFile = (p: string) => /\.(?:mp4|webm|mov)$/i.test(p || '');
+
+type ZoomTarget = { src: string; title: string; isVideo: boolean };
+
+/** 独立顶层且 memo 化的播放器组件：避免父组件刷新或打字时反复卸载重建 <video> 导致屏幕剧烈闪烁 */
+const ShotPreview = memo(function ShotPreview({
+  file,
+  stage,
+  versionNum,
+  poster,
+  gridFile,
+  title,
+  shotIndex,
+  onZoom,
+}: {
+  file: string;
+  stage: 'image' | 'video' | '';
+  versionNum: number;
+  poster?: string;
+  gridFile?: string;
+  title: string;
+  shotIndex: number;
+  onZoom: (z: ZoomTarget) => void;
+}) {
+  if (!file) return <div className="thumb" style={{ width: '16rem', height: '12rem' }}>无产出</div>;
+  const src = fileUrl(file);
+  if (stage === 'video' && isVideoFile(file)) {
+    return (
+      <div style={{ width: '16rem', display: 'flex', flexDirection: 'column', gap: '.45rem' }}>
+        <video
+          src={src}
+          poster={poster ? fileUrl(poster) : undefined}
+          controls
+          playsInline
+          preload="metadata"
+          style={{ width: '100%', maxHeight: '18rem', borderRadius: '.7rem', background: '#000', border: '1px solid var(--line)' }}
+        />
+        <div className="row" style={{ gap: '.35rem' }}>
+          <button className="btn ghost sm" style={{ flex: 1 }} onClick={() => onZoom({ src, title: `${title} · 镜头 ${shotIndex}`, isVideo: true })}>🔍 放大</button>
+          {gridFile && (
+            <button
+              className="btn ghost sm"
+              style={{ flex: 1 }}
+              title="左上=基准人物原图，其余三格=视频早中晚三帧，一秒看是否变脸"
+              onClick={() => onZoom({ src: fileUrl(gridFile), title: `${title} · 镜头 ${shotIndex}（四宫格看脸对比：左上=基准原图，其余三格=视频采样帧）`, isVideo: false })}
+            >
+              🖼️ 四宫格
+            </button>
+          )}
+          <button className="btn ghost sm" style={{ flex: 1 }} onClick={() => window.hive.reveal(file)}>📂 目录</button>
+        </div>
+      </div>
+    );
+  }
+  if (stage === 'image') {
+    return (
+      <div style={{ width: '16rem', display: 'flex', flexDirection: 'column', gap: '.45rem' }}>
+        <img
+          src={src}
+          style={{ width: '100%', maxHeight: '14rem', objectFit: 'cover', borderRadius: '.7rem', border: '1px solid var(--line)', cursor: 'pointer' }}
+          onClick={() => onZoom({ src, title: `${title} · 镜头 ${shotIndex}`, isVideo: false })}
+        />
+        <button className="btn ghost sm" onClick={() => window.hive.reveal(file)}>📂 打开文件夹</button>
+      </div>
+    );
+  }
+  return (
+    <div className="thumb" style={{ width: '16rem', height: '10rem', cursor: 'pointer' }} onClick={() => window.hive.reveal(file)}>
+      🎬 演示视频 v{versionNum}<br />点击打开所在文件夹
+    </div>
+  );
+});
+
+/** 独立局部状态的退回修改建议框：打字只重渲染本输入框，绝不触碰整页 <video> 播放器，彻底零闪烁 */
+function RejectNoteBox({ shotId }: { shotId: string }) {
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (busy) return;
+    const c = text.trim();
+    if (!c) {
+      alert('请先在输入框写上修改建议（例如：语速太快、手部变形、镜头太晃），再点退回返工！');
+      return;
+    }
+    setBusy(true);
+    try {
+      await window.hive.reject(shotId, c);
+      setText('');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="card" style={{ padding: '.65rem', background: 'var(--bg)' }}>
+      <label style={{ margin: '0 0 .35rem', fontSize: '.85rem' }}>✏️ 写修改建议（AI 导演自动重写成正向英文词）</label>
+      <textarea
+        style={{ minHeight: '4.5rem', fontSize: '.88rem' }}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder="例：人物手部变形 / 语速太快 / 镜头不要太晃 / 天使托住婴儿车要更明显"
+      />
+      <button className="btn bad sm" style={{ width: '100%', marginTop: '.45rem' }} disabled={busy} onClick={submit}>
+        {busy ? '✨ AI 导演正在改写提示词…' : '↩ 带建议退回返工'}
+      </button>
+    </div>
+  );
+}
+
+function groupByProject(entries: { p: Project; x: Shot }[]) {
+  const map = new Map<string, { p: Project; shots: Shot[] }>();
+  for (const { p, x } of entries) {
+    let g = map.get(p.id);
+    if (!g) { g = { p, shots: [] }; map.set(p.id, g); }
+    g.shots.push(x);
+  }
+  return Array.from(map.values());
+}
+
+export default function Review({ s, goSettings }: { s: AppState; goSettings?: () => void }) {
+  const [zoomed, setZoomed] = useState<ZoomTarget | null>(null);
+  const [editing, setEditing] = useState<{ id: string; title: string; voiceover: string; videoPrompt: string; duration: string } | null>(null);
+  const [viewTab, setViewTab] = useState<'all' | 'pending' | 'working' | 'approved'>('all');
+  const items = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'review' || x.status === 'failed').map((x) => ({ p, x })));
+  const working = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'running' || (x.status === 'queued' && x.feedback.length > 0)).map((x) => ({ p, x })));
+  const approved = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'approved').map((x) => ({ p, x })));
+  const accEmail = (id?: string | null) => s.accounts.find((a) => a.id === id)?.email || '';
+
+  const row = (p: Project, x: Shot, allowReject: boolean) => {
+    const latestV = x.versions[x.versions.length - 1];
+    const gridFile = x.qcGridFile || latestV?.qcGridFile;
+    const qc = x.aiQc;
+    return (
+      <div key={x.id} style={{ display: 'grid', gridTemplateColumns: '16rem 1fr 16rem', gap: '1.1rem', alignItems: 'start', padding: '1rem 0', borderBottom: '1px solid var(--line)' }}>
+        <ShotPreview
+          file={latestV?.file || ''}
+          stage={latestV?.stage || ''}
+          versionNum={latestV?.v || 0}
+          poster={x.sourceImage}
+          gridFile={gridFile}
+          title={p.title}
+          shotIndex={x.index}
+          onZoom={setZoomed}
+        />
+        <div style={{ minWidth: 0 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '.3rem' }}>
+            <b>{p.title}</b> · 镜头 {x.index} · {x.stage === 'image' ? '分镜图' : x.useTailFrame ? '尾帧续写视频' : '音画视频'}
+            <span className={`tag t-${x.status}`}>{x.status === 'failed' ? '失败' : x.status === 'review' ? '待质检' : '已通过'}</span>
+            {x.versions.length > 1 && <span className="tag t-running">🆕 返工新版 v{x.versions.length}</span>}
+            {qc?.status === 'checking' && <span className="tag t-running">🧠 AI 视觉审片中…</span>}
+            {qc?.status === 'pass' && <span className="tag t-approved" title={qc.reason}>✅ AI {qc.mode === 'video' ? '看片' : '看图'} {qc.score ?? '-'}/10</span>}
+            {qc?.status === 'fail' && <span className="tag t-failed" title={qc.reason}>⚠️ AI 拦截 {qc.score ?? '-'}/10</span>}
+            {qc?.status === 'error' && <span className="tag t-failed" title={qc.reason}>❌ 视觉Key异常（已拦截上云）</span>}
+            {qc?.physicsOk === false && <span className="tag t-failed">🚫 物理/穿帮拦截</span>}
+            {qc?.animated === false && <span className="tag t-failed">🚫 静止假动画</span>}
+          </div>
+          {qc?.reason && qc.status !== 'checking' && (
+            <div style={{ marginTop: '.35rem', fontSize: '.84rem', color: (qc.status === 'fail' || qc.status === 'error') ? 'var(--bad)' : 'var(--ok)' }}>
+              🧠 AI 质检结论：{qc.reason}
+              {qc.status === 'error' && '（请到「设置」测试或更换可用 Key；确认画面没问题也可直接点右侧「质检通过」）'}
+            </div>
+          )}
+          {(x.qcCriteria || p.qcCriteria) && (
+            <div style={{ marginTop: '.35rem', fontSize: '.83rem', color: 'var(--accent)' }}>
+              🎯 验收标准：{x.qcCriteria || p.qcCriteria}
+            </div>
+          )}
+          <div style={{ marginTop: '.4rem' }}><b>🎙 原文台词：</b>{x.voiceover}</div>
+          {p.cnText && (
+            <details style={{ marginTop: '.35rem' }}>
+              <summary className="muted" style={{ cursor: 'pointer' }}>🇨🇳 中文参考：{p.cnText.slice(0, 48)}{p.cnText.length > 48 ? '…（点击展开全文）' : ''}</summary>
+              <div className="muted" style={{ marginTop: '.3rem', whiteSpace: 'pre-wrap' }}>{p.cnText}</div>
+            </details>
+          )}
+          <details style={{ marginTop: '.35rem' }}>
+            <summary className="muted" style={{ cursor: 'pointer' }}>🎬 查看英文提示词</summary>
+            <div className="muted" style={{ marginTop: '.3rem' }}>{x.stage === 'image' ? x.imagePrompt : x.videoPrompt}</div>
+          </details>
+          {(x.anchorImage || x.sourceImage || gridFile) && (
+            <div className="row" style={{ marginTop: '.5rem', gap: '.7rem', flexWrap: 'wrap' }}>
+              {x.anchorImage && (
+                <div className="row" style={{ gap: '.35rem', cursor: 'pointer' }} onClick={() => setZoomed({ src: fileUrl(x.anchorImage!), title: `${p.title} · 基准人物原图`, isVideo: false })}>
+                  <img src={fileUrl(x.anchorImage)} style={{ width: '3.2rem', height: '3.2rem', objectFit: 'cover', borderRadius: '.4rem', border: '2px solid var(--accent)' }} />
+                  <span className="muted" style={{ fontSize: '.82rem' }}>基准人物原图</span>
+                </div>
+              )}
+              {x.sourceImage && x.sourceImage !== x.anchorImage && (
+                <div className="row" style={{ gap: '.35rem', cursor: 'pointer' }} onClick={() => setZoomed({ src: fileUrl(x.sourceImage!), title: `${p.title} · 镜头 ${x.index} 参考首帧`, isVideo: false })}>
+                  <img src={fileUrl(x.sourceImage)} style={{ width: '3.2rem', height: '3.2rem', objectFit: 'cover', borderRadius: '.4rem', border: '1px solid var(--line)' }} />
+                  <span className="muted" style={{ fontSize: '.82rem' }}>{x.useTailFrame ? '上段尾帧' : '参考首帧'}</span>
+                </div>
+              )}
+              {gridFile && (
+                <div className="row" style={{ gap: '.35rem', cursor: 'pointer' }} onClick={() => setZoomed({ src: fileUrl(gridFile), title: `${p.title} · 镜头 ${x.index} 四宫格看脸对比`, isVideo: false })}>
+                  <img src={fileUrl(gridFile)} style={{ width: '4.2rem', height: '3.2rem', objectFit: 'cover', borderRadius: '.4rem', border: '1px solid var(--line)' }} />
+                  <span className="muted" style={{ fontSize: '.82rem' }}>四宫格对比图</span>
+                </div>
+              )}
+            </div>
+          )}
+          {x.versions.length > 0 && (
+            <div className="muted" style={{ marginTop: '.35rem' }}>
+              版本 v{x.versions.length}（{x.versions[x.versions.length - 1].platform}）
+              {x.feedback.length > 0 && ` · 已退回返工 ${x.feedback.length} 次（上次意见：${x.feedback[x.feedback.length - 1].comment}）`}
+            </div>
+          )}
+          {x.status === 'failed' && x.lastError && <div className="bad-t" style={{ marginTop: '.3rem' }}>{x.lastError}</div>}
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '.55rem' }}>
+          {x.status === 'review' && (
+            <button className="btn ok" style={{ width: '100%' }} onClick={() => window.hive.approve(x.id)}>✅ 质检通过</button>
+          )}
+          {x.status === 'failed' && (
+            <button className="btn" style={{ width: '100%' }} onClick={() => window.hive.retry(x.id)}>🔁 重新生成</button>
+          )}
+          <button
+            className="btn ghost sm"
+            style={{ width: '100%' }}
+            onClick={() => setEditing({ id: x.id, title: `${p.title} · 镜头 ${x.index}`, voiceover: x.voiceover, videoPrompt: x.videoPrompt || x.imagePrompt, duration: x.duration || '8s' })}
+          >
+            ✏️ 编辑提示词 / 重跑
+          </button>
+          {allowReject && x.versions.length > 0 && <RejectNoteBox shotId={x.id} />}
+        </div>
+      </div>
+    );
+  };
+
+  const renderGrouped = (entries: { p: Project; x: Shot }[], allowReject: boolean) =>
+    groupByProject(entries).map(({ p, shots }) => {
+      const doneCnt = p.shots.filter((sh) => sh.status === 'approved').length;
+      const plat = p.lockedPlatform || p.platform || (p.platforms && p.platforms[0]) || '';
+      return (
+        <div key={p.id} style={{ marginTop: '.75rem' }}>
+          <div
+            className="row"
+            style={{
+              padding: '.45rem .7rem',
+              borderRadius: '.55rem',
+              background: 'var(--bg)',
+              border: '1px solid var(--line)',
+              justifyContent: 'space-between',
+              fontSize: '.86rem',
+            }}
+          >
+            <div className="row" style={{ gap: '.45rem' }}>
+              <strong>🎞️ {p.title}</strong>
+              {plat && <span className="tag t-queued">🔒 池：{plat}</span>}
+              <span className="muted">共 {p.shots.length} 镜头 · 已通过 {doneCnt}/{p.shots.length}</span>
+            </div>
+            <div className="row" style={{ gap: '.35rem' }}>
+              {p.finalFile && p.finalFile !== 'composing' && (
+                <button className="btn ok sm" style={{ padding: '.15rem .55rem', fontSize: '.78rem' }} onClick={() => window.hive.reveal(p.finalFile!)}>
+                  🎬 查看已拼完整成片
+                </button>
+              )}
+              <button
+                className="btn ghost sm"
+                style={{ padding: '.15rem .55rem', fontSize: '.78rem' }}
+                title="仅删除这一条项目及其所有分镜"
+                onClick={async () => {
+                  if (confirm(`确认删除项目「${p.title}」（共 ${p.shots.length} 镜头）？`)) {
+                    await window.hive.removeProject(p.id);
+                  }
+                }}
+              >
+                🗑️ 删此项目
+              </button>
+            </div>
+          </div>
+          {shots.map((x) => row(p, x, allowReject))}
+        </div>
+      );
+    });
+
+  return (
+    <>
+      <div className="page-head">
+        <h2>质检台 <span className="muted">（AI 后台异步整段看片防穿帮 + 四宫格一键对照）</span></h2>
+        <div className="seg">
+          <button className={viewTab === 'all' ? 'on' : ''} onClick={() => setViewTab('all')}>全部 ({items.length + working.length + approved.length})</button>
+          <button className={viewTab === 'pending' ? 'on' : ''} onClick={() => setViewTab('pending')}>待处理 ({items.length})</button>
+          <button className={viewTab === 'working' ? 'on' : ''} onClick={() => setViewTab('working')}>生成/返工 ({working.length})</button>
+          <button className={viewTab === 'approved' ? 'on' : ''} onClick={() => setViewTab('approved')}>已通过 ({approved.length})</button>
+        </div>
+      </div>
+
+      <div className="qc-toolbar">
+        <div className="row" style={{ gap: '.55rem', flexWrap: 'wrap' }}>
+          <label className={`toggle-pill ${s.settings.aiVisualQc !== false ? 'on' : ''}`} title="队员交片后后台异步看完整视频，抓倒走/悬空穿帮/变脸/静止假动画，异常绝不放行上云">
+            <input
+              type="checkbox"
+              checked={s.settings.aiVisualQc !== false}
+              onChange={(e) => window.hive.setSettings({ aiVisualQc: e.target.checked })}
+            />
+            <span>🧠 AI 看片防穿帮</span>
+            {s.settings.llm?.hasKey ? (
+              <span className="tag t-approved" style={{ fontSize: '.72rem' }}>{s.settings.llm.model}</span>
+            ) : (
+              <button
+                type="button"
+                className="tag t-review"
+                style={{ cursor: 'pointer', fontSize: '.72rem' }}
+                onClick={(e) => { e.preventDefault(); goSettings && goSettings(); }}
+              >
+                ⚠ 去设置配 Key
+              </button>
+            )}
+          </label>
+          <label className={`toggle-pill ${s.settings.autoApprove ? 'on' : ''}`} title="开启后：AI 看片通过即自动放行、自动解锁尾帧续写并合成完整成片；关闭则停在质检台等你人工确认">
+            <input
+              type="checkbox"
+              checked={!!s.settings.autoApprove}
+              onChange={(e) => window.hive.setSettings({ autoApprove: e.target.checked })}
+            />
+            <span>🤖 通过自动放行</span>
+          </label>
+          <label className={`toggle-pill ${s.settings.autoUploadCloud !== false ? 'on' : ''}`} title="开启后：全部分镜合成完整成片时自动上传谷歌云盘；关闭则仅保存在本地文件夹，随时可去交付中心手动上传">
+            <input
+              type="checkbox"
+              checked={s.settings.autoUploadCloud !== false}
+              onChange={(e) => window.hive.setSettings({ autoUploadCloud: e.target.checked })}
+            />
+            <span>{s.settings.autoUploadCloud !== false ? '☁️ 成片自动上云' : '💾 仅存本地（不上云）'}</span>
+          </label>
+        </div>
+        <div className="row" style={{ gap: '.45rem' }}>
+          {s.projects.length > 0 && (
+            <button
+              className="btn ghost sm"
+              onClick={async () => {
+                if (confirm(`确认一键清空质检台里的全部 ${s.projects.length} 个项目队列？\n（已合成导出的成片文件不会被删除）`)) {
+                  await window.hive.clearProjects();
+                }
+              }}
+            >
+              🗑️ 一键清空队列（{s.projects.length}）
+            </button>
+          )}
+        </div>
+      </div>
+      {(viewTab === 'all' || viewTab === 'working') && working.length > 0 && (
+        <div className="card glow" style={{ marginBottom: '1rem' }}>
+          <h3>🔄 正在生成 / 返工修复中（{working.length}）</h3>
+          {working.map(({ p, x }) => {
+            const lastFb = x.feedback[x.feedback.length - 1];
+            const who = accEmail(x.currentAccount);
+            return (
+              <div key={x.id} className="row" style={{ padding: '.6rem 0', borderBottom: '1px solid var(--line)', justifyContent: 'space-between' }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <b>{p.title}</b> · 镜头 {x.index}{' '}
+                  <span className={`tag t-${x.status}`}>{x.status === 'running' ? '⚡ AI 正在重拍生成中…' : '⏳ 排队等待队员接单'}</span>
+                  {who && <span className="muted" style={{ marginLeft: '.5rem' }}>执行队员：{who}</span>}
+                  {lastFb && <div className="muted" style={{ marginTop: '.25rem' }}>📝 本次返工建议：{lastFb.comment}（当前已有 {x.versions.length} 个历史版本，完成后将出 v{x.versions.length + 1}）</div>}
+                  {x.lastError && <div className="bad-t" style={{ marginTop: '.2rem', fontSize: '.85rem' }}>上次异常：{x.lastError}</div>}
+                </div>
+                <div className="row" style={{ gap: '.35rem' }}>
+                  <button className="btn ghost sm" onClick={() => setEditing({ id: x.id, title: `${p.title} · 镜头 ${x.index}`, voiceover: x.voiceover, videoPrompt: x.videoPrompt || x.imagePrompt, duration: x.duration || '8s' })}>✏️ 编辑</button>
+                  <button className="btn ghost sm" onClick={() => window.hive.retry(x.id)}>🔁 立即重拍</button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {(viewTab === 'all' || viewTab === 'pending') && (
+        <div className="card">
+          <h3>待处理 {items.length}</h3>
+          {items.length === 0 && <div className="muted">暂无待质检内容 🎉</div>}
+          {renderGrouped(items, true)}
+        </div>
+      )}
+      {(viewTab === 'all' || viewTab === 'approved') && (
+        <div className="card" style={{ marginTop: viewTab === 'all' ? '1rem' : 0 }}>
+          <h3>已通过 {approved.length}（发现问题仍可写建议退回）</h3>
+          {approved.length === 0 && <div className="muted">暂无已通过片段</div>}
+          {renderGrouped(approved, true)}
+        </div>
+      )}
+
+      {editing && (
+        <div className="modal" onClick={() => setEditing(null)}>
+          <div className="card" onClick={(e) => e.stopPropagation()}>
+            <h3>✏️ 编辑镜头参数：{editing.title}</h3>
+            <label>原文台词 / 标题</label>
+            <input value={editing.voiceover} onChange={(e) => setEditing({ ...editing, voiceover: e.target.value })} />
+            <label>视频生成提示词</label>
+            <textarea style={{ minHeight: '6rem' }} value={editing.videoPrompt} onChange={(e) => setEditing({ ...editing, videoPrompt: e.target.value })} />
+            <label>时长</label>
+            <input value={editing.duration} onChange={(e) => setEditing({ ...editing, duration: e.target.value })} placeholder="例：8s" />
+            <div className="row" style={{ marginTop: '.9rem', justifyContent: 'flex-end' }}>
+              <button className="btn ghost sm" onClick={() => setEditing(null)}>取消</button>
+              <button
+                className="btn sm"
+                onClick={async () => {
+                  await window.hive.editShot(editing.id, { voiceover: editing.voiceover, videoPrompt: editing.videoPrompt, duration: editing.duration, requeue: true });
+                  setEditing(null);
+                }}
+              >
+                💾 保存并重新排队生成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {zoomed && (
+        <div className="modal" onClick={() => setZoomed(null)}>
+          <div className="card" style={{ width: 'min(52rem, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ marginBottom: '.6rem' }}>
+              <h3 style={{ margin: 0 }}>{zoomed.title}</h3>
+              <div className="spacer" />
+              <button className="btn ghost sm" onClick={() => setZoomed(null)}>✕ 关闭</button>
+            </div>
+            {zoomed.isVideo ? (
+              <video src={zoomed.src} controls autoPlay style={{ width: '100%', maxHeight: '75vh', borderRadius: '.7rem', background: '#000' }} />
+            ) : (
+              <img src={zoomed.src} style={{ width: '100%', maxHeight: '75vh', objectFit: 'contain', borderRadius: '.7rem' }} />
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

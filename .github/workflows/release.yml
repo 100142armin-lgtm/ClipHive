@@ -1,0 +1,120 @@
+name: Build & Publish ClipHive Release (Win + Mac)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '目标 Release Tag（例如 v1.0.0，留空则读取 package.json 版本）'
+        required: false
+        default: 'v1.0.0'
+      platforms:
+        description: '构建平台（mac / both）'
+        required: false
+        default: 'mac'
+        type: choice
+        options:
+          - mac
+          - both
+
+permissions:
+  contents: write
+
+jobs:
+  build-mac:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: node --test tests/*.test.js
+
+      - name: Build macOS DMG (Apple Silicon arm64 + Intel x64)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run build && npx electron-builder --mac --publish never
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v$(node -p "require('./package.json').version")"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS DMGs to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "ClipHive 影巢 $TAG" --notes "自动构建发布 $TAG（支持 Windows 与 macOS）"
+          fi
+          gh release upload "$TAG" release/*.dmg --clobber
+
+  build-win:
+    if: github.event_name == 'push' || inputs.platforms == 'both'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: |
+          $tests = (Get-ChildItem tests\*.test.js).FullName
+          node --test $tests
+
+      - name: Build Windows NSIS Installer
+        run: npm run build && npx electron-builder --win --publish never
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $ver = node -p "require('./package.json').version"
+            $tag = "v$ver"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload Windows EXE to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "ClipHive 影巢 $tag" --notes "自动构建发布 $tag（支持 Windows 与 macOS）"
+          }
+          $exes = (Get-ChildItem release\*.exe).FullName
+          gh release upload $tag $exes --clobber
