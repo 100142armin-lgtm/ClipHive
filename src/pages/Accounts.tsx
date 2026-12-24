@@ -1,6 +1,59 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Account, AppState, Platform } from '../types';
-import { EyeIcon, EyeOffIcon } from '../icons';
+
+const AVATAR_GRADIENTS = [
+  'linear-gradient(135deg, #2563eb, #4f46e5)',
+  'linear-gradient(135deg, #0891b2, #2563eb)',
+  'linear-gradient(135deg, #059669, #0d9488)',
+  'linear-gradient(135deg, #7c3aed, #db2777)',
+  'linear-gradient(135deg, #d97706, #ea580c)',
+  'linear-gradient(135deg, #4f46e5, #06b6d4)',
+];
+
+function avatarGradient(seed: string) {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+  return AVATAR_GRADIENTS[h % AVATAR_GRADIENTS.length];
+}
+
+function avatarInitial(displayName?: string, email?: string) {
+  const s = (displayName || email || '?').trim();
+  return s ? s[0].toUpperCase() : '?';
+}
+
+/** 解析多行批量粘贴的邮箱列表（支持：每行一个邮箱，或「邮箱 备注昵称」/「邮箱 | 备注昵称」，自动去重） */
+function parseBulkEmails(raw: string): { email: string; displayName: string }[] {
+  const seen = new Set<string>();
+  const out: { email: string; displayName: string }[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // 兼容用逗号/分号隔开的同一行多个纯邮箱
+    const parts = trimmed.includes('@') && /[;,]/.test(trimmed) && !/\s+\|\s+/.test(trimmed)
+      ? trimmed.split(/[;,]/).map((x) => x.trim()).filter(Boolean)
+      : [trimmed];
+    for (const item of parts) {
+      const m = item.match(/([^\s|,:;]+@[^\s|,:;]+)/);
+      if (m) {
+        const email = m[1].trim();
+        const key = email.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const rest = item.replace(m[1], '').replace(/^[\s|,:：-]+|[\s|,:：-]+$/g, '').trim();
+        out.push({ email, displayName: rest });
+      } else if (item.length >= 2) {
+        // 也允许直接输入自定义账号代号（不含 @）
+        const segs = item.split(/\s+|\|/).map((x) => x.trim()).filter(Boolean);
+        const email = segs[0];
+        const key = email.toLowerCase();
+        if (!email || seen.has(key)) continue;
+        seen.add(key);
+        out.push({ email, displayName: segs.slice(1).join(' ') });
+      }
+    }
+  }
+  return out;
+}
 
 function formatQuota(a: Account, p?: Platform) {
   const q = a.quota;
@@ -21,18 +74,19 @@ function formatQuota(a: Account, p?: Platform) {
 
 export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] }) {
   const [poolTab, setPoolTab] = useState<string>('all');
-  const [f, setF] = useState({ platform: plats[0]?.id || 'muse', email: '', password: '', totp: '', proxy: '' });
-  const [showPwd, setShowPwd] = useState(false);
-  const [showTotp, setShowTotp] = useState(false);
+  const [addPlat, setAddPlat] = useState<string>(plats[0]?.id || 'muse');
+  const [bulkText, setBulkText] = useState('');
+  const [bulkProxy, setBulkProxy] = useState('');
+  const [showBulkProxy, setShowBulkProxy] = useState(false);
   const [tip, setTip] = useState('');
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
   const [editing, setEditing] = useState<Account | null>(null);
-  const [ef, setEf] = useState({ email: '', password: '', totp: '', clearTotp: false, proxy: '' });
+  const [ef, setEf] = useState({ email: '', displayName: '', proxy: '', totp: '', clearTotp: false });
 
-  // 一键多开无痕注册器状态（默认折叠，让上方平台池额度与队员列表一屏直达）
+  // 批量添加表单默认在无账号时自动展开，有账号时可一键展开
+  const [showAddForm, setShowAddForm] = useState(s.accounts.length === 0);
   const [showLauncher, setShowLauncher] = useState(false);
-  const [showAddForm, setShowAddForm] = useState(false);
   const [browsers, setBrowsers] = useState<{ id: string; name: string }[]>([]);
   const [presets, setPresets] = useState<{ id: string; name: string; url: string }[]>([]);
   const [browserId, setBrowserId] = useState('');
@@ -50,6 +104,11 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
     }).catch(() => {});
   }, []);
 
+  const parsedEntries = useMemo(() => parseBulkEmails(bulkText), [bulkText]);
+  const curPlat = plats.find((x) => x.id === addPlat);
+  const visibleAccounts = poolTab === 'all' ? s.accounts : s.accounts.filter((a) => a.platform === poolTab);
+  const flash = (m: string) => { setTip(m); setTimeout(() => setTip(''), 5500); };
+
   const togglePreset = (id: string) => setSelectedPresets((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
 
   const launchMultiReg = async () => {
@@ -64,9 +123,18 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
     }
   };
 
-  const curPlat = plats.find((x) => x.id === f.platform);
-  const visibleAccounts = poolTab === 'all' ? s.accounts : s.accounts.filter((a) => a.platform === poolTab);
-  const flash = (m: string) => { setTip(m); setTimeout(() => setTip(''), 5000); };
+  const handleBulkAdd = async () => {
+    if (!parsedEntries.length) return;
+    const res = await window.hive.addAccountsBulk({
+      platform: addPlat,
+      entries: parsedEntries.map((x) => ({ email: x.email, displayName: x.displayName, proxy: bulkProxy.trim() })),
+    });
+    setBulkText('');
+    setBulkProxy('');
+    setPoolTab(addPlat);
+    const skipTxt = res.skipped.length ? `（已自动跳过 ${res.skipped.length} 个重复邮箱）` : '';
+    flash(`✅ 已批量添加 ${res.addedCount} 个账号到【${curPlat?.name || addPlat}】池${skipTxt}，点击下方每个账号的「🔑 登录」即可在独立网页登录并自动抓头像昵称！`);
+  };
 
   const copyTotp = async (a: Account) => {
     const r = await window.hive.getTotp(a.id);
@@ -84,7 +152,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
         : a.platform === 'flow' && r.quota?.remainingCredits != null
           ? `剩余 ${r.quota.remainingCredits} 点`
           : `本周已用 ${r.quota?.usedPercent ?? 0}%`;
-      flash(r.ok ? `✅ ${a.email} 额度已更新（${detail}）` : `⚠ ${a.email}：${r.error}`);
+      flash(r.ok ? `✅ ${a.displayName || a.email} 额度与头像已刷新（${detail}）` : `⚠ ${a.email}：${r.error}`);
     } finally { setCheckingId(null); }
   };
 
@@ -99,13 +167,16 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
 
   const openEdit = (a: Account) => {
     setEditing(a);
-    setEf({ email: a.email, password: '', totp: '', clearTotp: false, proxy: a.proxy || '' });
+    setEf({ email: a.email, displayName: a.displayName || '', proxy: a.proxy || '', totp: '', clearTotp: false });
   };
 
   const saveEdit = async () => {
     if (!editing) return;
-    const patch: Partial<Account> & { password?: string; totp?: string } = { email: ef.email.trim(), proxy: ef.proxy.trim() };
-    if (ef.password) patch.password = ef.password;
+    const patch: Partial<Account> & { totp?: string } = {
+      email: ef.email.trim(),
+      displayName: ef.displayName.trim(),
+      proxy: ef.proxy.trim(),
+    };
     if (ef.clearTotp) patch.totp = '';
     else if (ef.totp.trim()) patch.totp = ef.totp.trim();
     await window.hive.updateAccount(editing.id, patch);
@@ -116,9 +187,9 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
   return (
     <>
       <div className="page-head">
-        <h2>多平台独立账号池管理 <span className="muted">（每号独立隔离分区 · 互不串池）</span></h2>
+        <h2>多平台独立账号池管理 <span className="muted">（免存密码 · 批量贴邮箱 · 独立隔离浏览器登录）</span></h2>
         <div className="row">
-          <button className="btn sm" onClick={() => setShowAddForm(!showAddForm)}>{showAddForm ? '收起添加表单' : '＋ 添加新队员'}</button>
+          <button className="btn sm" onClick={() => setShowAddForm(!showAddForm)}>{showAddForm ? '收起批量添加' : '＋ 批量添加队员'}</button>
           <button className="btn ghost sm" onClick={() => setShowLauncher(!showLauncher)}>{showLauncher ? '收起多开器' : '🚀 多开无痕注册器'}</button>
         </div>
       </div>
@@ -137,7 +208,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
               key={p.id}
               className={`card stat ${active ? 'glow' : ''}`}
               style={{ padding: '.8rem .95rem', cursor: 'pointer' }}
-              onClick={() => { setPoolTab(active ? 'all' : p.id); setF((x) => ({ ...x, platform: p.id })); }}
+              onClick={() => { setPoolTab(active ? 'all' : p.id); setAddPlat(p.id); }}
             >
               <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap' }}>
                 <strong style={{ fontSize: '.9rem' }}>{p.name}</strong>
@@ -155,15 +226,15 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
       </div>
 
       {showLauncher && (
-      <div className="card glow" style={{ marginBottom: '1rem' }}>
-        <div className="row">
-          <div>
-            <h3 style={{ margin: 0 }}>🚀 一键多开无痕注册浏览器（真 Chrome / Edge，防风控、关闭即焚）</h3>
-            <div className="muted">注册新号专用：独立临时目录 + 无痕模式 + 自动九宫格排布，注册完把账号填到下方列表长期托管</div>
+        <div className="card glow" style={{ marginBottom: '1rem' }}>
+          <div className="row">
+            <div>
+              <h3 style={{ margin: 0 }}>🚀 一键多开无痕注册浏览器（真 Chrome / Edge，防风控、关闭即焚）</h3>
+              <div className="muted">注册新号专用：独立临时目录 + 无痕模式 + 自动九宫格排布，注册完把邮箱批量贴到下方即可</div>
+            </div>
+            <div className="spacer" />
+            <button className="btn ghost sm" onClick={() => setShowLauncher(false)}>收起</button>
           </div>
-          <div className="spacer" />
-          <button className="btn ghost sm" onClick={() => setShowLauncher(false)}>收起</button>
-        </div>
           <div style={{ marginTop: '.85rem' }}>
             <label style={{ marginTop: 0 }}>① 选择要一键直达的官方注册/入口（可多选，每个窗口自动打开对应标签页）</label>
             <div className="chips" style={{ marginBottom: '.8rem' }}>
@@ -207,60 +278,79 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
               </div>
             )}
           </div>
-      </div>
+        </div>
       )}
 
       {showAddForm && (
-      <div className="card" style={{ marginBottom: '1rem' }}>
-        <div className="row" style={{ justifyContent: 'space-between', marginBottom: '.4rem' }}>
-          <h3 style={{ margin: 0 }}>＋ 添加新队员（独立浏览器隔离分区，各平台额度互不混用）</h3>
-          <button className="btn ghost sm" onClick={() => setShowAddForm(false)}>收起</button>
-        </div>
-        <div className="grid g2">
-          <div>
-            <label>归属平台池</label>
-            <select value={f.platform} onChange={(e) => setF({ ...f, platform: e.target.value })}>
-              {plats.map((x) => <option key={x.id} value={x.id}>{x.name}{x.adapterReady ? '（已就绪）' : '（待联调）'}</option>)}
-            </select>
+        <div className="card glow" style={{ marginBottom: '1rem' }}>
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: '.65rem' }}>
+            <div>
+              <h3 style={{ margin: 0 }}>＋ 批量添加队员账号（免填密码 · 选平台后直接粘贴邮箱）</h3>
+              <div className="muted" style={{ fontSize: '.84rem', marginTop: '.15rem' }}>
+                软件不收集也不保存任何账号密码；添加后点下方每个账号的「🔑 登录」直接在独立官方网页登录，登录完成会自动抓回头像和昵称。
+              </div>
+            </div>
+            <button className="btn ghost sm" onClick={() => setShowAddForm(false)}>收起</button>
           </div>
-          <div>
-            <label>邮箱 / 账号</label>
-            <input value={f.email} placeholder="例：account1@gmail.com" onChange={(e) => setF({ ...f, email: e.target.value })} />
-          </div>
-          <div>
-            <label>登录密码（本地系统级加密保存）</label>
-            <div className="keybox">
-              <input type={showPwd ? 'text' : 'password'} value={f.password} placeholder="输入密码" onChange={(e) => setF({ ...f, password: e.target.value })} />
-              <button className="ico-btn" type="button" title={showPwd ? '隐藏密码' : '显示密码'} onClick={() => setShowPwd(!showPwd)}>{showPwd ? <EyeOffIcon /> : <EyeIcon />}</button>
+
+          <div style={{ marginBottom: '.7rem' }}>
+            <label style={{ marginTop: 0 }}>① 选择归属平台池</label>
+            <div className="chips">
+              {plats.map((x) => (
+                <button
+                  key={x.id}
+                  type="button"
+                  className={`chip ${addPlat === x.id ? 'on' : ''}`}
+                  onClick={() => setAddPlat(x.id)}
+                >
+                  {addPlat === x.id ? '✓ ' : ''}{x.name}{x.adapterReady ? '' : '（待联调）'}
+                </button>
+              ))}
             </div>
           </div>
+
           <div>
-            <label>二步验证密钥 2FA / TOTP（可选）</label>
-            <div className="keybox">
-              <input type={showTotp ? 'text' : 'password'} value={f.totp} placeholder="例：JBSWY3DPEHPK3PXP（填后自动算 6 位动态码）" onChange={(e) => setF({ ...f, totp: e.target.value })} />
-              <button className="ico-btn" type="button" title={showTotp ? '隐藏密钥' : '显示密钥'} onClick={() => setShowTotp(!showTotp)}>{showTotp ? <EyeOffIcon /> : <EyeIcon />}</button>
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: '.3rem' }}>
+              <label style={{ margin: 0 }}>② 粘贴账号邮箱（每行一个，支持一次粘贴 10~50 个，自动去重）</label>
+              <span className={`tag ${parsedEntries.length > 0 ? 't-approved' : 't-queued'}`}>
+                已识别 {parsedEntries.length} 个账号
+              </span>
             </div>
+            <textarea
+              style={{ minHeight: '6.8rem', fontFamily: 'Consolas, "Microsoft YaHei", monospace', fontSize: '.9rem', lineHeight: 1.55 }}
+              value={bulkText}
+              onChange={(e) => setBulkText(e.target.value)}
+              placeholder={'每行粘贴一个邮箱，也可在邮箱后空格加备注名：\naccount1@mozmail.com\naccount2@mozmail.com  主力号2\naccount3@gmail.com'}
+            />
           </div>
-          <div style={{ gridColumn: '1 / -1' }}>
-            <label>独立代理（留空则自动走系统代理 / VPN；同平台挂 4 个号以上建议各自绑独立端口）</label>
-            <input value={f.proxy} placeholder="例：http://127.0.0.1:7891 或 socks5://127.0.0.1:1080" onChange={(e) => setF({ ...f, proxy: e.target.value })} />
+
+          <div className="row" style={{ marginTop: '.75rem', gap: '.6rem', flexWrap: 'wrap' }}>
+            <button className="btn" disabled={!parsedEntries.length} onClick={handleBulkAdd}>
+              ＋ 一键添加到【{curPlat?.name || addPlat}】池{parsedEntries.length > 0 ? `（${parsedEntries.length} 个）` : ''}
+            </button>
+            <button className="btn ghost sm" type="button" onClick={() => setShowBulkProxy(!showBulkProxy)}>
+              {showBulkProxy ? '收起代理设置' : '⚙ 可选：统一绑定代理端口'}
+            </button>
+            {bulkText && (
+              <button className="btn ghost sm" type="button" onClick={() => setBulkText('')}>清空输入</button>
+            )}
           </div>
+
+          {showBulkProxy && (
+            <div style={{ marginTop: '.6rem' }}>
+              <label style={{ marginTop: 0 }}>统一独立代理（留空则默认走系统代理 / VPN；单号不同代理可在下方列表点「编辑」单独改）</label>
+              <input value={bulkProxy} placeholder="例：http://127.0.0.1:7891 或 socks5://127.0.0.1:1080" onChange={(e) => setBulkProxy(e.target.value)} />
+            </div>
+          )}
         </div>
-        {curPlat?.oauthOnly && <p className="muted">💡 提示：{curPlat.name} 使用 Google 账号登录，首次点「🔑 登录」时弹窗会自动填账密与 2FA 码，完成后点右下角绿色按钮保存会话即可永久免登。</p>}
-        <button className="btn" style={{ marginTop: '.8rem' }} disabled={!f.email.trim()} onClick={async () => {
-          await window.hive.addAccount({ platform: f.platform, email: f.email.trim(), password: f.password, totp: f.totp.trim(), proxy: f.proxy.trim() });
-          setF({ ...f, email: '', password: '', totp: '', proxy: '' });
-          flash(`✅ 已添加到【${curPlat?.name || f.platform}】账号池，点下方「🔑 登录」完成首次授权即可`);
-        }}>＋ 添加到该平台池</button>
-      </div>
       )}
 
       <div className="card">
-        <div className="row" style={{ marginBottom: '.8rem' }}>
+        <div className="row" style={{ marginBottom: '.8rem', flexWrap: 'wrap', gap: '.5rem' }}>
           <div className="seg">
             <button className={poolTab === 'all' ? 'on' : ''} onClick={() => setPoolTab('all')}>全部 ({s.accounts.length})</button>
             {plats.map((p) => (
-              <button key={p.id} className={poolTab === p.id ? 'on' : ''} onClick={() => { setPoolTab(p.id); setF((x) => ({ ...x, platform: p.id })); }}>
+              <button key={p.id} className={poolTab === p.id ? 'on' : ''} onClick={() => { setPoolTab(p.id); setAddPlat(p.id); }}>
                 {p.name} ({s.accounts.filter((a) => a.platform === p.id).length})
               </button>
             ))}
@@ -282,9 +372,18 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
           </button>
           <button className="btn ghost sm" disabled={checkingAll || !visibleAccounts.length} onClick={checkPool}>{checkingAll ? '检测中…' : '🔄 刷新当前池额度'}</button>
         </div>
-        {tip && <p className="ok-t" style={{ marginTop: 0 }}>{tip}</p>}
+        {tip && <div className="note-box ok-t" style={{ marginBottom: '.75rem' }}>{tip}</div>}
         <table>
-          <thead><tr><th>平台池</th><th>账号</th><th>状态</th><th>剩余额度</th><th>2FA</th><th>代理</th><th>操作</th></tr></thead>
+          <thead>
+            <tr>
+              <th>平台池</th>
+              <th>队员账号（头像 / 昵称 / 邮箱）</th>
+              <th>状态</th>
+              <th>剩余额度</th>
+              <th>代理</th>
+              <th>操作</th>
+            </tr>
+          </thead>
           <tbody>
             {visibleAccounts.map((a) => {
               const p = plats.find((x) => x.id === a.platform);
@@ -292,45 +391,105 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
               const coolMin = cool ? Math.max(1, Math.ceil(((a.cooldownUntil || 0) - Date.now()) / 60000)) : 0;
               return (
                 <tr key={a.id}>
-                  <td><b>{p?.name || a.platform}</b></td>
-                  <td><b>{a.email}</b>{a.quota?.plan && <div className="muted">{a.quota.plan}</div>}</td>
-                  <td>{!a.enabled ? '已停用' : cool ? <span className="bad-t">冷却中({coolMin}m)</span> : a.loggedIn ? <span className="ok-t">● 在线</span> : <span className="bad-t">● 未登录</span>}{a.busy && ' · 工作中'}</td>
+                  <td>
+                    <b>{p?.name || a.platform}</b>
+                    {a.quota?.plan && <div className="muted" style={{ fontSize: '.78rem' }}>{a.quota.plan}</div>}
+                  </td>
+                  <td>
+                    <div className="row" style={{ gap: '.65rem', flexWrap: 'nowrap', alignItems: 'center' }}>
+                      {a.avatar ? (
+                        <img
+                          src={a.avatar}
+                          alt={a.displayName || a.email}
+                          style={{ width: '2.35rem', height: '2.35rem', borderRadius: '50%', objectFit: 'cover', flexShrink: 0, border: '1.5px solid var(--line)' }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: '2.35rem', height: '2.35rem', borderRadius: '50%', flexShrink: 0,
+                            background: avatarGradient(a.email || a.id), color: '#fff',
+                            display: 'flex', alignItems: 'center', justifyContent: 'center',
+                            fontWeight: 700, fontSize: '.95rem', boxShadow: '0 2px 8px rgba(0,0,0,.14)',
+                          }}
+                        >
+                          {avatarInitial(a.displayName, a.email)}
+                        </div>
+                      )}
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 700, lineHeight: 1.25, wordBreak: 'break-all' }}>
+                          {a.displayName || a.email}
+                        </div>
+                        {a.displayName && (
+                          <div className="muted" style={{ fontSize: '.8rem', wordBreak: 'break-all' }}>{a.email}</div>
+                        )}
+                      </div>
+                    </div>
+                  </td>
+                  <td>
+                    {!a.enabled ? (
+                      <span className="muted">已停用</span>
+                    ) : cool ? (
+                      <span className="bad-t">冷却中({coolMin}m)</span>
+                    ) : a.loggedIn ? (
+                      <span className="ok-t">● 在线</span>
+                    ) : (
+                      <span className="bad-t">● 待登录</span>
+                    )}
+                    {a.busy && <div className="muted" style={{ fontSize: '.78rem' }}>工作中…</div>}
+                  </td>
                   <td>
                     <div>{formatQuota(a, p)}</div>
                     {p?.adapterReady && a.quota?.error && <div className="bad-t" style={{ fontSize: '.8rem' }}>{a.quota.error}</div>}
                   </td>
-                  <td>{a.hasTotp ? <button className="btn ghost sm" onClick={() => copyTotp(a)}>🔢 复制码</button> : <span className="muted">无</span>}</td>
-                  <td className="muted">{a.proxy || '系统代理'}</td>
-                  <td className="row">
-                    <button className="btn sm" onClick={() => window.hive.loginAccount(a.id)}>{a.loggedIn ? '🌐 窗口' : '🔑 登录'}</button>
-                    {cool && (
-                      <button className="btn ok sm" onClick={async () => { await window.hive.clearCooldown(a.id); flash(`🔓 已解除 ${a.email} 的冷却休眠`); }}>
-                        🔓 解除冷却
-                      </button>
-                    )}
-                    {p?.adapterReady && <button className="btn ghost sm" disabled={checkingId === a.id} onClick={() => checkOne(a)}>{checkingId === a.id ? '读取中…' : '📊 测额度'}</button>}
-                    {(a.platform === 'vids' || a.platform === 'flow') && (
+                  <td className="muted" style={{ fontSize: '.84rem' }}>{a.proxy || '系统代理'}</td>
+                  <td>
+                    <div className="row" style={{ gap: '.35rem', flexWrap: 'wrap' }}>
                       <button
-                        className="btn ghost sm"
-                        title="同一个 Google 账号共享登录态，一键同步到另一个平台池（额度各自独立）"
-                        onClick={async () => {
-                          const r = await window.hive.cloneGoogleAccount(a.id);
-                          const targetName = r.targetPlat === 'flow' ? 'Google Flow' : 'Google Vids';
-                          flash(r.existed ? `ℹ️ ${a.email} 已存在于 ${targetName} 池中` : `✅ 已将 ${a.email} 共享同步到 ${targetName} 池（免重复登录，额度独立计算）`);
-                        }}
+                        className={`btn sm ${a.loggedIn ? 'ghost' : ''}`}
+                        onClick={() => window.hive.loginAccount(a.id)}
                       >
-                        🔗 同步到{a.platform === 'vids' ? 'Flow' : 'Vids'}
+                        {a.loggedIn ? '🌐 窗口' : '🔑 登录'}
                       </button>
-                    )}
-                    <button className="btn ghost sm" onClick={() => openEdit(a)}>✏️ 编辑</button>
-                    <button className="btn ghost sm" onClick={() => window.hive.updateAccount(a.id, { enabled: !a.enabled })}>{a.enabled ? '停用' : '启用'}</button>
-                    <button className="btn ghost sm" onClick={() => confirm('删除该账号？') && window.hive.removeAccount(a.id)}>删除</button>
+                      {cool && (
+                        <button className="btn ok sm" onClick={async () => { await window.hive.clearCooldown(a.id); flash(`🔓 已解除 ${a.email} 的冷却休眠`); }}>
+                          🔓 解封
+                        </button>
+                      )}
+                      {p?.adapterReady && (
+                        <button className="btn ghost sm" disabled={checkingId === a.id} onClick={() => checkOne(a)}>
+                          {checkingId === a.id ? '读取中…' : '📊 测额度'}
+                        </button>
+                      )}
+                      {(a.platform === 'vids' || a.platform === 'flow') && (
+                        <button
+                          className="btn ghost sm"
+                          title="同一个 Google 账号共享登录态，一键同步到另一个平台池（额度各自独立）"
+                          onClick={async () => {
+                            const r = await window.hive.cloneGoogleAccount(a.id);
+                            const targetName = r.targetPlat === 'flow' ? 'Google Flow' : 'Google Vids';
+                            flash(r.existed ? `ℹ️ ${a.email} 已存在于 ${targetName} 池中` : `✅ 已将 ${a.email} 共享同步到 ${targetName} 池（免重复登录，额度独立计算）`);
+                          }}
+                        >
+                          🔗 同步{a.platform === 'vids' ? 'Flow' : 'Vids'}
+                        </button>
+                      )}
+                      {a.hasTotp && (
+                        <button className="btn ghost sm" onClick={() => copyTotp(a)}>🔢 2FA码</button>
+                      )}
+                      <button className="btn ghost sm" onClick={() => openEdit(a)}>✏️ 编辑</button>
+                      <button className="btn ghost sm" onClick={() => window.hive.updateAccount(a.id, { enabled: !a.enabled })}>{a.enabled ? '停用' : '启用'}</button>
+                      <button className="btn ghost sm" onClick={() => confirm('删除该账号？') && window.hive.removeAccount(a.id)}>删除</button>
+                    </div>
                   </td>
                 </tr>
               );
             })}
             {visibleAccounts.length === 0 && (
-              <tr><td colSpan={7} className="muted" style={{ textAlign: 'center', padding: '1.2rem' }}>当前平台池还没有账号，请在上方添加。</td></tr>
+              <tr>
+                <td colSpan={6} className="muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                  当前平台池还没有账号，点上方「＋ 批量添加队员」一次粘贴多个邮箱即可开工！
+                </td>
+              </tr>
             )}
           </tbody>
         </table>
@@ -338,19 +497,24 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
 
       {editing && (
         <div className="modal" onClick={() => setEditing(null)}>
-          <div className="card" onClick={(e) => e.stopPropagation()}>
-            <h3>编辑账号：{editing.email}</h3>
+          <div className="card" style={{ width: 'min(30rem, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+            <h3>编辑队员：{editing.displayName || editing.email}</h3>
+            <label>显示昵称 / 备注名（登录后会自动抓取，也可手动修改）</label>
+            <input value={ef.displayName} placeholder="例：常記 / 小红主力号" onChange={(e) => setEf({ ...ef, displayName: e.target.value })} />
             <label>邮箱 / 账号</label>
             <input value={ef.email} onChange={(e) => setEf({ ...ef, email: e.target.value })} />
-            <label>修改密码（留空则保持原密码不变）</label>
-            <input type="password" value={ef.password} placeholder="不修改请留空" onChange={(e) => setEf({ ...ef, password: e.target.value })} />
-            <label>二步验证密钥 2FA / TOTP（{editing.hasTotp ? '已配置，留空保持不变' : '未配置'}）</label>
-            <input value={ef.totp} disabled={ef.clearTotp} placeholder="填入新的 Base32 2FA 密钥" onChange={(e) => setEf({ ...ef, totp: e.target.value })} />
-            {editing.hasTotp && (
-              <label style={{ fontWeight: 400 }}><input type="checkbox" style={{ width: 'auto' }} checked={ef.clearTotp} onChange={(e) => setEf({ ...ef, clearTotp: e.target.checked })} /> 清除已保存的 2FA 密钥</label>
-            )}
             <label>独立代理（留空则默认走系统代理 / VPN）</label>
-            <input value={ef.proxy} placeholder="例：http://127.0.0.1:7891" onChange={(e) => setEf({ ...ef, proxy: e.target.value })} />
+            <input value={ef.proxy} placeholder="例：http://127.0.0.1:7891 或 socks5://127.0.0.1:1080" onChange={(e) => setEf({ ...ef, proxy: e.target.value })} />
+            <details style={{ marginTop: '.7rem' }}>
+              <summary className="muted" style={{ cursor: 'pointer', fontSize: '.85rem' }}>高级：可选 2FA 动态码密钥（通常不需要填）</summary>
+              <label>二步验证密钥 2FA / TOTP（{editing.hasTotp ? '已配置，留空保持不变' : '未配置'}）</label>
+              <input value={ef.totp} disabled={ef.clearTotp} placeholder="填入 Base32 2FA 密钥（仅用于本机算码）" onChange={(e) => setEf({ ...ef, totp: e.target.value })} />
+              {editing.hasTotp && (
+                <label style={{ fontWeight: 400 }}>
+                  <input type="checkbox" style={{ width: 'auto' }} checked={ef.clearTotp} onChange={(e) => setEf({ ...ef, clearTotp: e.target.checked })} /> 清除已保存的 2FA 密钥
+                </label>
+              )}
+            </details>
             <div className="row" style={{ marginTop: '1rem' }}>
               <button className="btn" onClick={saveEdit}>保存修改</button>
               <button className="btn ghost" onClick={() => setEditing(null)}>取消</button>

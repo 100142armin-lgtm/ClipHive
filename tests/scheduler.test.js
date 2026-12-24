@@ -481,3 +481,37 @@ test('人工退回 AI 返修导演重写 + POLICY_BLOCKED 不误惩罚健康账�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Engine.addAccountsBulk：批量导入多邮箱自动去重、免存密码并保留备注昵称', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { Engine } = require('../electron/engine');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliphive_bulk_acc_'));
+  try {
+    const eng = new Engine({ dataDir: dir, driver: { generate: async () => ({ ok: true }) } });
+    const r1 = eng.addAccountsBulk({
+      platform: 'muse',
+      entries: [
+        { email: 'team1@example.com', displayName: '小红1号' },
+        { email: 'TEAM1@example.com', displayName: '重复忽略' },
+        { email: 'team2@example.com' },
+      ],
+    });
+    assert.equal(r1.addedCount, 2);
+    assert.deepEqual(r1.skipped, ['TEAM1@example.com']);
+    assert.equal(eng.state.accounts[0].displayName, '小红1号');
+    assert.equal(eng.state.accounts[0].password, '', '批量建号不应存任何密码');
+
+    // 二次粘贴相同邮箱自动跳过
+    const r2 = eng.addAccountsBulk({
+      platform: 'muse',
+      entries: [{ email: 'team2@example.com' }, { email: 'team3@example.com' }],
+    });
+    assert.equal(r2.addedCount, 1);
+    assert.deepEqual(r2.skipped, ['team2@example.com']);
+    assert.equal(eng.state.accounts.length, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -492,11 +492,79 @@ class Engine {
   }
 
   // ---- 对外操作（IPC / HTTP 共用） ----
-  addAccount({ platform = 'muse', email, password, totp, proxy, note }) {
+  addAccount({ platform = 'muse', email, password = '', totp = '', proxy = '', note = '', displayName = '', avatar = '' }) {
     const p = byId(platform);
     if (!p) throw new Error('未知平台：' + platform);
-    const acc = { id: S.uid('acc'), platform: p.id, email, password, totp: totp || '', proxy: proxy || '', note: note || '', enabled: true, loggedIn: false, credits: p.dailyFree, quota: null, refreshDay: new Date().toDateString(), busy: false, busySince: 0, currentTaskTitle: '', lastActiveAt: Date.now(), completedCount: 0, failedCount: 0 };
+    const acc = {
+      id: S.uid('acc'),
+      platform: p.id,
+      email: String(email || '').trim(),
+      displayName: String(displayName || '').trim(),
+      avatar: String(avatar || '').trim(),
+      password: password || '',
+      totp: totp || '',
+      proxy: proxy || '',
+      note: note || '',
+      enabled: true,
+      loggedIn: false,
+      credits: p.dailyFree,
+      quota: null,
+      refreshDay: new Date().toDateString(),
+      busy: false,
+      busySince: 0,
+      currentTaskTitle: '',
+      lastActiveAt: Date.now(),
+      completedCount: 0,
+      failedCount: 0,
+    };
     this.state.accounts.push(acc); this.save(); return acc.id;
+  }
+  addAccountsBulk({ platform = 'muse', entries = [] }) {
+    const p = byId(platform);
+    if (!p) throw new Error('未知平台：' + platform);
+    const existing = new Set(
+      this.state.accounts
+        .filter((a) => a.platform === p.id)
+        .map((a) => String(a.email || '').trim().toLowerCase())
+    );
+    const addedIds = [];
+    const skipped = [];
+    for (const raw of Array.isArray(entries) ? entries : []) {
+      const email = String(raw && raw.email ? raw.email : '').trim();
+      if (!email) continue;
+      const key = email.toLowerCase();
+      if (existing.has(key)) {
+        skipped.push(email);
+        continue;
+      }
+      existing.add(key);
+      const id = S.uid('acc');
+      this.state.accounts.push({
+        id,
+        platform: p.id,
+        email,
+        displayName: String(raw.displayName || '').trim(),
+        avatar: String(raw.avatar || '').trim(),
+        password: '',
+        totp: '',
+        proxy: String(raw.proxy || '').trim(),
+        note: String(raw.note || '').trim(),
+        enabled: true,
+        loggedIn: false,
+        credits: p.dailyFree,
+        quota: null,
+        refreshDay: new Date().toDateString(),
+        busy: false,
+        busySince: 0,
+        currentTaskTitle: '',
+        lastActiveAt: Date.now(),
+        completedCount: 0,
+        failedCount: 0,
+      });
+      addedIds.push(id);
+    }
+    if (addedIds.length) this.save();
+    return { addedIds, addedCount: addedIds.length, skipped };
   }
   updateAccount(id, patch) { Object.assign(this.state.accounts.find((a) => a.id === id) || {}, patch); this.save(); }
   removeAccount(id) { this.state.accounts = this.state.accounts.filter((a) => a.id !== id); this.save(); }

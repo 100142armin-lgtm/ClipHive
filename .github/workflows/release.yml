@@ -9,7 +9,7 @@ on:
       tag:
         description: '目标 Release Tag（例如 v1.0.0，留空则读取 package.json 版本）'
         required: false
-        default: 'v1.1.0'
+        default: 'v1.1.1'
       platforms:
         description: '构建平台（mac / both）'
         required: false

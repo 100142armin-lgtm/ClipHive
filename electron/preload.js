@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const call = (n) => (...a) => ipcRenderer.invoke(n, ...a);
 contextBridge.exposeInMainWorld('hive', {
   state: call('state'), platforms: call('platforms'), setPaused: call('engine:setPaused'),
-  addAccount: call('account:add'), updateAccount: call('account:update'), removeAccount: call('account:remove'), cloneGoogleAccount: call('account:cloneGoogle'),
+  addAccount: call('account:add'), addAccountsBulk: call('account:addBulk'), updateAccount: call('account:update'), removeAccount: call('account:remove'), cloneGoogleAccount: call('account:cloneGoogle'),
   loginAccount: call('account:login'), markLoggedIn: call('account:markLoggedIn'), clearCooldown: call('account:clearCooldown'), workerScreenshot: call('worker:screenshot'), getTotp: call('account:totp'),
   checkQuota: call('account:checkQuota'), checkAllQuotas: call('account:checkAllQuotas'), refreshPairCode: call('api:refreshPairCode'),
   launcherInfo: call('launcher:info'), launchIncognito: call('launcher:open'), closeIncognito: call('launcher:closeAll'),

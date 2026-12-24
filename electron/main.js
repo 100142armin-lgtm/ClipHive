@@ -102,6 +102,73 @@ async function dumpWindowDom(win, platformId) {
   return { outFile, frameCount: frameDumps.length, totalControls: frameDumps.reduce((t, x) => t + x.count, 0) };
 }
 
+/** 从已登录的平台窗口自动抓取账号真实昵称与头像（本地转轻量 DataURL 离线可用，不含任何敏感凭据） */
+async function extractWindowProfile(win, platform = '') {
+  if (!win || win.isDestroyed()) return { displayName: '', avatar: '' };
+  try {
+    const raw = await win.webContents.executeJavaScript(`(() => {
+      let displayName = '';
+      let avatarUrl = '';
+      // 1. Google 系（Flow / Vids）：从右上角 Google 帳戶 图标读取真实昵称与头像
+      const gBtn = document.querySelector('flow-header-user-icon, [aria-label*="Google 帳戶"], [aria-label*="Google 账号"], [aria-label*="Google Account" i]');
+      if (gBtn) {
+        const al = (gBtn.getAttribute('aria-label') || (gBtn.querySelector('[aria-label]') && gBtn.querySelector('[aria-label]').getAttribute('aria-label')) || '').replace(/\\s+/g, ' ').trim();
+        const m = /(?:Google\\s*(?:帳戶|账号|Account))[：:\\s]+([^(\\n,]+)/i.exec(al);
+        if (m && m[1]) displayName = m[1].trim();
+        const gImg = gBtn.querySelector('img');
+        if (gImg && gImg.src && /^https?:|^data:image/i.test(gImg.src)) avatarUrl = gImg.src;
+      }
+      // 2. 通用平台（Muse AI / Dola / Vidu）：找页面角落、设置面板或账户区域的用户头像与昵称
+      if (!avatarUrl) {
+        const imgs = Array.from(document.querySelectorAll('img')).filter((i) => {
+          const r = i.getBoundingClientRect();
+          const s = (i.currentSrc || i.src || '');
+          const st = getComputedStyle(i);
+          const isRound = parseFloat(st.borderRadius) >= 12 || (st.borderRadius || '').includes('%');
+          const alt = ((i.alt || '') + ' ' + (i.className || '') + ' ' + ((i.parentElement && (i.parentElement.getAttribute('aria-label') || i.parentElement.getAttribute('data-testid'))) || '')).toLowerCase();
+          return r.width >= 20 && r.width <= 84 && Math.abs(r.width - r.height) <= 12
+            && /^https?:|^data:image/i.test(s)
+            && !/logo|brand|favicon|emoji|sticker/i.test(s + ' ' + alt)
+            && (/googleusercontent|avatar|profile|user|account|photo|gravatar/i.test(s) || /avatar|profile|account|user|帳戶|账号|頭像|头像/i.test(alt) || isRound);
+        });
+        const best = imgs.find((i) => /googleusercontent|lh3\.|avatar|profile/i.test(i.src || '')) || imgs[0];
+        if (best) {
+          avatarUrl = best.currentSrc || best.src || '';
+          if (!displayName) {
+            const pTxt = ((best.alt || '') || (best.parentElement && (best.parentElement.getAttribute('aria-label') || best.parentElement.innerText)) || '').replace(/\\s+/g, ' ').trim();
+            if (pTxt && pTxt.length >= 2 && pTxt.length <= 36 && !/@/.test(pTxt) && !/avatar|profile|icon|logo|image/i.test(pTxt)) {
+              displayName = pTxt;
+            }
+          }
+        }
+      }
+      return { displayName: displayName.slice(0, 36), avatarUrl };
+    })()`, true).catch(() => ({ displayName: '', avatarUrl: '' }));
+
+    let avatar = '';
+    const u = String(raw && raw.avatarUrl ? raw.avatarUrl : '').trim();
+    if (u.startsWith('data:image/') && u.length <= 90000) {
+      avatar = u;
+    } else if (/^https?:\/\//i.test(u)) {
+      try {
+        const r = await win.webContents.session.fetch(u);
+        if (r.ok) {
+          const ct = String(r.headers.get('content-type') || '').toLowerCase();
+          if (/^image\/(?:png|jpe?g|webp|gif|avif)/i.test(ct)) {
+            const buf = Buffer.from(await r.arrayBuffer());
+            if (buf.length > 100 && buf.length <= 80000) {
+              avatar = `data:${ct.split(';')[0]};base64,${buf.toString('base64')}`;
+            }
+          }
+        }
+      } catch { /* ignore avatar fetch errors */ }
+    }
+    return { displayName: String(raw && raw.displayName ? raw.displayName : '').trim(), avatar };
+  } catch {
+    return { displayName: '', avatar: '' };
+  }
+}
+
 /** 同一个 Google 邮箱在 Flow 和 Google Vids 两个平台池共享浏览器登录分区（登一次两边都能跑，额度账本仍独立！） */
 function partitionForAccount(acc) {
   if (['flow', 'vids'].includes(acc.platform) && acc.email) {
@@ -147,14 +214,21 @@ async function openAccountWindow(acc, { show = true } = {}) {
     if (!win || win.isDestroyed()) return;
     const full = engine.state.accounts.find((a) => a.id === acc.id);
     if (!full) return;
+    const pwd = dec(full.password);
     const totp = full.totp ? generateTotp(dec(full.totp)) : null;
     if (show) {
-      win.webContents.executeJavaScript(overlayScript({ platformName: plat.name, hasTotp: !!totp })).catch(() => {});
+      win.webContents.executeJavaScript(overlayScript({
+        platformName: plat.name,
+        email: full.email || '',
+        hasTotp: !!totp,
+        hasPassword: !!pwd,
+      })).catch(() => {});
     }
-    if (!full.loggedIn || force || totp) {
+    // 仅在账号确实保存了密码或 2FA 密钥时才自动填表；默认免存密码模式下，仅在输入框空白时友好帮填一次邮箱，绝不干扰用户手动输入
+    if ((!full.loggedIn || force || totp) && (pwd || totp || full.email)) {
       win.webContents.executeJavaScript(autofillScript({
         email: full.email,
-        password: dec(full.password),
+        password: pwd,
         totpCode: totp ? totp.code : '',
         remainSec: totp ? totp.remainSec : 0,
         force,
@@ -176,16 +250,28 @@ async function openAccountWindow(acc, { show = true } = {}) {
       }).catch(() => {});
     }
     else if (msg === '__HIVE_CMD__:done') {
-      engine.updateAccount(acc.id, { loggedIn: true, needsAttention: false, cooldownUntil: 0 });
-      // 若为 Google 系账号（Flow / Vids），自动同步同邮箱另一平台池的在线状态（共享 Google 会话）
-      if (['flow', 'vids'].includes(acc.platform) && acc.email) {
-        const sib = engine.state.accounts.find((x) => x.id !== acc.id && ['flow', 'vids'].includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
-        if (sib && !sib.loggedIn) engine.updateAccount(sib.id, { loggedIn: true, needsAttention: false, cooldownUntil: 0 });
-      }
-      activityLog && activityLog.add('ok', 'account', `账号登录成功：[${plat.name}] ${acc.email} 已上线，可以接单干活`);
-      if (!win.isDestroyed()) win.hide();
-      // 登录完成后，仅对已就绪的适配器（如 Muse）自动在后台读取真实额度
-      if (plat && plat.adapterReady) refreshAccountQuota(acc.id).catch(() => {});
+      (async () => {
+        const prof = await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' }));
+        const cur = engine.state.accounts.find((a) => a.id === acc.id);
+        const patch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
+        if (prof.displayName && !(cur && cur.displayName)) patch.displayName = prof.displayName;
+        if (prof.avatar) patch.avatar = prof.avatar;
+        engine.updateAccount(acc.id, patch);
+        // 若为 Google 系账号（Flow / Vids），自动同步同邮箱另一平台池的在线状态与头像昵称（共享 Google 会话）
+        if (['flow', 'vids'].includes(acc.platform) && acc.email) {
+          const sib = engine.state.accounts.find((x) => x.id !== acc.id && ['flow', 'vids'].includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
+          if (sib) {
+            const sibPatch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
+            if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
+            if (prof.avatar) sibPatch.avatar = prof.avatar;
+            engine.updateAccount(sib.id, sibPatch);
+          }
+        }
+        activityLog && activityLog.add('ok', 'account', `账号登录成功：[${plat.name}] ${prof.displayName ? `${prof.displayName} (${acc.email})` : acc.email} 已上线，可以接单干活`);
+        if (!win.isDestroyed()) win.hide();
+        // 登录完成后，仅对已就绪的适配器（如 Muse / Flow / Vids）自动在后台读取真实额度
+        if (plat && plat.adapterReady) refreshAccountQuota(acc.id).catch(() => {});
+      })();
     }
   });
 
@@ -240,15 +326,19 @@ async function refreshAccountQuota(id) {
   const win = await openAccountWindow(acc, { show: false });
   try {
     const q = await ad.readQuota(win);
+    const prof = (!acc.avatar || !acc.displayName) ? await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
     const inQuotaLock = acc.quotaExhaustedUntil && acc.quotaExhaustedUntil > Date.now();
     // 若该号刚在实际生成时触发了平台周/日视频上限，测额度面板时绝不盲目覆盖复活，防止反复空跑！
-    engine.updateAccount(id, {
+    const patch = {
       loggedIn: true,
       needsAttention: false,
       lastError: '',
       credits: inQuotaLock ? 0 : q.credits,
       quota: { ...q, error: inQuotaLock ? '已触发平台生成上限（休眠避坑中，可点「解除冷却」强行恢复）' : null },
-    });
+    };
+    if (prof.displayName && !acc.displayName) patch.displayName = prof.displayName;
+    if (prof.avatar && !acc.avatar) patch.avatar = prof.avatar;
+    engine.updateAccount(id, patch);
     activityLog && activityLog.add('info', 'account', `测完额度：[${byId(acc.platform)?.name || acc.platform}] ${acc.email} 当前剩余 ${inQuotaLock ? '0（触发上限休眠中）' : q.credits}`);
     return { ok: true, quota: q };
   } catch (e) {
@@ -269,7 +359,8 @@ function setupIpc() {
   h('state', () => engine.snapshot());
   h('platforms', () => PLATFORMS);
   h('engine:setPaused', (paused) => engine.setPaused(!!paused, 'manual'));
-  h('account:add', (a) => engine.addAccount({ ...a, password: enc(a.password || ''), totp: a.totp ? enc(a.totp) : '' }));
+  h('account:add', (a) => engine.addAccount({ ...a, password: a.password ? enc(a.password) : '', totp: a.totp ? enc(a.totp) : '' }));
+  h('account:addBulk', (payload) => engine.addAccountsBulk(payload));
   h('account:update', (id, patch) => {
     const next = { ...patch };
     if (next.password) next.password = enc(next.password); else delete next.password;
@@ -293,7 +384,7 @@ function setupIpc() {
     const targetPlat = src.platform === 'vids' ? 'flow' : 'vids';
     const exists = engine.state.accounts.find((x) => x.platform === targetPlat && String(x.email || '').toLowerCase() === String(src.email || '').toLowerCase());
     if (exists) return { ok: true, existed: true, targetPlat, id: exists.id };
-    const newId = engine.addAccount({ platform: targetPlat, email: src.email, password: src.password, totp: src.totp, proxy: src.proxy, note: src.note });
+    const newId = engine.addAccount({ platform: targetPlat, email: src.email, displayName: src.displayName || '', avatar: src.avatar || '', password: src.password, totp: src.totp, proxy: src.proxy, note: src.note });
     if (src.loggedIn) engine.updateAccount(newId, { loggedIn: true });
     activityLog && activityLog.add('ok', 'account', `已将 Google 账号 ${src.email} 共享同步到 [${byId(targetPlat)?.name || targetPlat}] 池（免重复登录，额度独立计算）`);
     return { ok: true, existed: false, targetPlat, id: newId };
