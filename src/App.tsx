@@ -22,6 +22,33 @@ export default function App() {
   const [updateProg, setUpdateProg] = useState<UpdateProgress | null>(null);
   const [downloadedFile, setDownloadedFile] = useState('');
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [checkingUpd, setCheckingUpd] = useState(false);
+  const [updToast, setUpdToast] = useState('');
+
+  const handleQuickCheckUpdate = async () => {
+    if (updateInfo?.hasUpdate) {
+      setShowUpdateModal(true);
+      return;
+    }
+    if (checkingUpd) return;
+    setCheckingUpd(true);
+    setUpdToast('');
+    try {
+      const res = await window.hive.checkUpdate();
+      setUpdateInfo(res);
+      if (res.hasUpdate) {
+        setShowUpdateModal(true);
+      } else {
+        setUpdToast(`✅ 已是最新 v${res.currentVersion}`);
+        setTimeout(() => setUpdToast(''), 3000);
+      }
+    } catch {
+      setUpdToast('⚠️ 检查更新失败，请检查网络');
+      setTimeout(() => setUpdToast(''), 3500);
+    } finally {
+      setCheckingUpd(false);
+    }
+  };
 
   useEffect(() => {
     window.hive.state().then(setS);
@@ -105,7 +132,7 @@ export default function App() {
           {s.paused ? '▶ 继续开工' : '⏸ 暂停全部'}
         </button>
         <div className="spacer" />
-        {updateInfo?.hasUpdate && (
+        {updateInfo?.hasUpdate ? (
           <button
             className="btn sm"
             style={{
@@ -117,6 +144,16 @@ export default function App() {
             onClick={() => setShowUpdateModal(true)}
           >
             ✨ 发现新版 v{updateInfo.latestVersion} · 一键更新
+          </button>
+        ) : (
+          <button
+            className="btn ghost sm"
+            style={{ whiteSpace: 'nowrap' }}
+            disabled={checkingUpd}
+            title="点击立即检查 GitHub 是否有新版本可一键升级"
+            onClick={handleQuickCheckUpdate}
+          >
+            {checkingUpd ? '⏳ 检查中…' : (updToast || '🔄 检查更新')}
           </button>
         )}
         <div className="seg" aria-label="字号">
