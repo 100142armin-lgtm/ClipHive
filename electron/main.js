@@ -201,10 +201,13 @@ async function openAccountWindow(acc, { show = true } = {}) {
   } else {
     await ses.setProxy({ mode: 'direct' });
   }
+  const appIconPath = process.platform === 'win32'
+    ? (fs.existsSync(path.join(__dirname, '..', 'public', 'icon.ico')) ? path.join(__dirname, '..', 'public', 'icon.ico') : path.join(__dirname, '..', 'public', 'logo.png'))
+    : path.join(__dirname, '..', 'public', 'logo.png');
   win = new BrowserWindow({
     width: 1120, height: 800, show,
     title: `${plat.name} - ${acc.email}`,
-    icon: path.join(__dirname, '..', 'public', 'logo.png'),
+    icon: appIconPath,
     webPreferences: { session: ses, contextIsolation: true, sandbox: true },
   });
   win.setMenuBarVisibility(false);
@@ -297,7 +300,10 @@ async function openAccountWindow(acc, { show = true } = {}) {
 }
 
 function createMainWindow() {
-  mainWin = new BrowserWindow({ width: 1360, height: 860, minWidth: 1100, minHeight: 700, backgroundColor: '#0b1020', title: 'ClipHive 影巢', icon: path.join(__dirname, '..', 'public', 'logo.png'), webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, webviewTag: true } });
+  const winIconPath = process.platform === 'win32'
+    ? (fs.existsSync(path.join(__dirname, '..', 'public', 'icon.ico')) ? path.join(__dirname, '..', 'public', 'icon.ico') : path.join(__dirname, '..', 'public', 'logo.png'))
+    : path.join(__dirname, '..', 'public', 'logo.png');
+  mainWin = new BrowserWindow({ width: 1360, height: 860, minWidth: 1100, minHeight: 700, backgroundColor: '#0b1020', title: 'ClipHive 影巢', icon: winIconPath, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, webviewTag: true } });
   mainWin.setMenuBarVisibility(false);
   if (process.env.VITE_DEV) mainWin.loadURL('http://localhost:5173'); else mainWin.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   // 关闭主窗口时同步销毁所有后台隐藏的账号窗口并彻底退出，防止残留进程占端口

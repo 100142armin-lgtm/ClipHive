@@ -8,6 +8,7 @@ import ReversePrompt from './pages/ReversePrompt';
 import Delivery from './pages/Delivery';
 import Logs from './pages/Logs';
 import UpdateModal from './components/UpdateModal';
+import { ClipHiveLogo } from './components/ClipHiveLogo';
 import { SunIcon, MoonIcon, FontA, BrainIcon, SparklesIcon, ReviewIcon, UsersIcon, PackageIcon, LogsIcon, GearIcon } from './icons';
 
 type Tab = 'commander' | 'reverse' | 'review' | 'accounts' | 'delivery' | 'logs' | 'settings';
@@ -107,7 +108,7 @@ export default function App() {
   return (
     <div className="app">
       <header className="top">
-        <div className="brand"><img src="./logo.png" alt="ClipHive" />ClipHive <small>影巢 v{appVer}</small></div>
+        <div className="brand"><ClipHiveLogo size={32} />ClipHive <small>影巢 v{appVer}</small></div>
         <i className="top-divider" />
         {s.settings.mode === 'demo' ? <span className="tag t-review">演示模式</span> : <span className="tag t-approved">真实网页</span>}
         {s.settings.lockedPlatform && (
