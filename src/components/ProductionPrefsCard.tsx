@@ -8,6 +8,12 @@ export default function ProductionPrefsCard({ s }: { s: AppState }) {
   const [langCode, setLangCode] = useState(s.settings.langCode || 'PT');
   const [teamSop, setTeamSop] = useState(s.settings.teamSop || '');
   const [showSop, setShowSop] = useState(false);
+  const [customMotionText, setCustomMotionText] = useState(() =>
+    (s.settings.customMotionPresets || [])
+      .map((p) => [String(p.name || '').replace(/^⭐\s*/, ''), p.en || '', p.qc || ''].join('｜').replace(/｜+$/, ''))
+      .join('\n')
+  );
+  const [showMotionEdit, setShowMotionEdit] = useState(false);
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -21,7 +27,8 @@ export default function ProductionPrefsCard({ s }: { s: AppState }) {
       langCode: (langCode.trim() || 'PT').toUpperCase(),
       teamSop: teamSop.trim(),
     });
-    setMsg('✅ 已保存任务表、成片命名与团队制片规范');
+    await window.hive.saveCustomMotionPresets(customMotionText);
+    setMsg('✅ 已保存任务表、成片命名、团队 SOP 与自定义运镜预设');
   };
 
   const testSheet = async () => {
@@ -88,24 +95,41 @@ export default function ProductionPrefsCard({ s }: { s: AppState }) {
       </div>
       <div className="muted" style={{ fontSize: '.8rem', marginTop: '.4rem' }}>成片命名预览：<code>{previewName}</code></div>
 
-      <div style={{ marginTop: '.6rem' }}>
+      <div className="row" style={{ marginTop: '.6rem', gap: '.45rem' }}>
         <button className="btn ghost sm" onClick={() => setShowSop(!showSop)}>
-          📜 {showSop ? '收起' : '配置'}团队制片规范（SOP 底线）{teamSop.trim() ? ' · 已填写' : ''}
+          📜 {showSop ? '收起' : '配置'}团队制片规范（SOP）{teamSop.trim() ? ' · 已填' : ''}
         </button>
-        {showSop && (
-          <div style={{ marginTop: '.45rem' }}>
-            <textarea
-              style={{ minHeight: '5.5rem', fontSize: '.84rem' }}
-              value={teamSop}
-              onChange={(e) => setTeamSop(e.target.value)}
-              onBlur={saveAll}
-              placeholder="写下团队统一画风、禁忌与验收底线（每次自动发给队长，新人也能稳定出片）。例：1. 默认 9:16 竖屏，严禁静态图缩放；2. 多镜头必须人物与服装严格一致；3. 绝不出现多余乱码文字、畸变手指或悬空穿帮道具。"
-            />
-          </div>
-        )}
+        <button className="btn ghost sm" onClick={() => setShowMotionEdit(!showMotionEdit)}>
+          🎥 {showMotionEdit ? '收起' : '自定义'}运镜预设{(s.settings.customMotionPresets || []).length ? ` · ${(s.settings.customMotionPresets || []).length} 条` : ''}
+        </button>
       </div>
+      {showSop && (
+        <div style={{ marginTop: '.45rem' }}>
+          <textarea
+            style={{ minHeight: '5.5rem', fontSize: '.84rem' }}
+            value={teamSop}
+            onChange={(e) => setTeamSop(e.target.value)}
+            onBlur={saveAll}
+            placeholder="写下团队统一画风、禁忌与验收底线（每次自动发给队长，新人也能稳定出片）。例：1. 默认 9:16 竖屏，严禁静态图缩放；2. 多镜头必须人物与服装严格一致；3. 绝不出现多余乱码文字、畸变手指或悬空穿帮道具。"
+          />
+        </div>
+      )}
+      {showMotionEdit && (
+        <div style={{ marginTop: '.45rem' }}>
+          <div className="muted" style={{ fontSize: '.76rem', marginBottom: '.25rem' }}>
+            每行一条，格式：<code>预设名称｜英文运镜提示词｜可选中文验收标准</code>（保存后立刻出现在指挥台「🎥 运镜预设」下拉里）
+          </div>
+          <textarea
+            style={{ minHeight: '5.5rem', fontSize: '.82rem', fontFamily: 'Consolas, monospace' }}
+            value={customMotionText}
+            onChange={(e) => setCustomMotionText(e.target.value)}
+            onBlur={saveAll}
+            placeholder={'例：教堂神父缓推｜Slow steady dolly push-in, subject centered, one continuous shot, no cuts.｜镜头平稳缓推，无切镜跳帧'}
+          />
+        </div>
+      )}
 
-      <div className="row" style={{ marginTop: '.9rem', justifyContent: 'space-between', paddingTop: '.75rem', borderTop: '1px solid var(--line)' }}>
+      <div className="row" style={{ marginTop: '.9rem', justifyContent: 'space-between', paddingTop: '.75rem', borderTop: '1px solid var(--line)', gap: '.5rem', flexWrap: 'wrap' }}>
         <div className="row" style={{ gap: '.5rem' }}>
           <span className="muted">默认画幅：</span>
           <div className="seg">
@@ -113,7 +137,33 @@ export default function ProductionPrefsCard({ s }: { s: AppState }) {
             <button className={s.settings.aspectRatio === '16:9' ? 'on' : ''} onClick={() => window.hive.setSettings({ aspectRatio: '16:9' })}>🖥️ 16:9 横屏</button>
           </div>
         </div>
-        <button className="btn sm" onClick={saveAll}>💾 保存配置</button>
+        <div className="row" style={{ gap: '.4rem' }}>
+          <button
+            className="btn ghost sm"
+            title="导出脱敏团队模板包（含 SOP、自定义运镜、任务表与生产偏好，自动剔除你的个人 Key 与账号）"
+            onClick={async () => {
+              const r = await window.hive.exportTeamTemplate();
+              if (r.ok) setMsg('✅ 已导出脱敏团队模板包（不含任何个人密钥与账号），可直接发给新同事导入！');
+            }}
+          >
+            📤 导出团队模板
+          </button>
+          <button
+            className="btn ghost sm"
+            title="导入团队长分享的模板包（仅同步 SOP、运镜、表格与生产偏好，绝不覆盖你的个人账号和 Key）"
+            onClick={async () => {
+              try {
+                const r = await window.hive.importTeamTemplate();
+                if (r.ok) setMsg(`✅ 已导入团队模板（同步了 ${r.count || 0} 项团队标准，个人账号与 Key 保持不变）`);
+              } catch (e: unknown) {
+                setMsg('❌ 导入失败：' + (e instanceof Error ? e.message : String(e)));
+              }
+            }}
+          >
+            📥 导入团队模板
+          </button>
+          <button className="btn sm" onClick={saveAll}>💾 保存配置</button>
+        </div>
       </div>
 
       {msg && <div className="note-box">{msg}</div>}

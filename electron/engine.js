@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const S = require('./scheduler');
 const { PLATFORMS, byId } = require('./platforms');
+const motionPresets = require('./motionPresets');
 
 /** 引擎：持久化状态 + 调度循环。driver 可插拔（demo 模拟 / real 网页自动化）。 */
 class Engine {
@@ -50,6 +51,11 @@ class Engine {
       if (s.settings.showWorkerWindow === undefined) s.settings.showWorkerWindow = false;
       if (!s.settings.bossId) s.settings.bossId = 'native';
       if (s.settings.teamSop === undefined) s.settings.teamSop = '';
+      if (s.settings.motionPreset === undefined) s.settings.motionPreset = '';
+      if (!Array.isArray(s.settings.customMotionPresets)) s.settings.customMotionPresets = [];
+      if (s.settings.trimBreath === undefined) s.settings.trimBreath = false;
+      if (s.settings.subtitleMode === undefined) s.settings.subtitleMode = 'off';
+      if (s.settings.maxVisualRetries === undefined) s.settings.maxVisualRetries = 2;
       if (s.settings.autoCleanAssets === undefined) s.settings.autoCleanAssets = false;
       if (s.settings.gdrive === undefined) s.settings.gdrive = null;
       return s;
@@ -75,6 +81,11 @@ class Engine {
           showWorkerWindow: false,
           bossId: 'native',
           teamSop: '',
+          motionPreset: '',
+          customMotionPresets: [],
+          trimBreath: false,
+          subtitleMode: 'off',
+          maxVisualRetries: 2,
           autoCleanAssets: false,
           gdrive: null,
           apiToken: require('crypto').randomBytes(16).toString('hex'),
@@ -314,17 +325,47 @@ class Engine {
     prj.finalFile = 'composing';
     this.log.add('info', 'compose', prj.imageOnly ? `导出成图：「${prj.title}」已质检通过，正在导出最终高清图片…` : `开始拼片：「${prj.title}」全部分镜都通过了，正在用 FFmpeg 合成最终成片…`);
     try {
-      prj.finalFile = await this.driver.compose({ project: prj, dataDir: this.dataDir });
+      const composed = await this.driver.compose({
+        project: prj,
+        dataDir: this.dataDir,
+        settings: this.state.settings,
+        log: (lv, msg) => this.log.add(lv === 'warn' ? 'warn' : 'info', 'compose', msg),
+      });
+      if (composed && typeof composed === 'object') {
+        prj.finalFile = composed.finalFile || null;
+        prj.subtitleFile = composed.subtitleFile || null;
+        prj.burnedVideoFile = composed.burnedVideoFile || null;
+        if (Array.isArray(composed.postProcessNotes) && composed.postProcessNotes.length) {
+          this.log.add('info', 'compose', `后处理完成：「${prj.title}」· ${composed.postProcessNotes.join('；')}`);
+        }
+      } else {
+        prj.finalFile = composed;
+      }
       this.log.add('ok', 'compose', prj.imageOnly ? `成图出炉：「${prj.title}」已导出高清图片` : `成片出炉：「${prj.title}」已合成完整 MP4 视频`, prj.finalFile || '');
-      // 1. 若绑定了本地同步盘目录（如 Google Drive 桌面端），自动复制一份成片
+      // 1. 若绑定了本地同步盘目录（如 Google Drive 桌面端），自动复制一份成片（若附带 .srt 字幕或硬烧录字幕版则自动建立同名子文件夹打包）
       const cloudDir = this.state.settings.cloudFolder;
       if (cloudDir && prj.finalFile && fs.existsSync(prj.finalFile)) {
         try {
-          fs.mkdirSync(cloudDir, { recursive: true });
-          const dest = path.join(cloudDir, path.basename(prj.finalFile));
+          const extras = [prj.subtitleFile, prj.burnedVideoFile].filter((f) => f && fs.existsSync(f));
+          const safeTitle = String(prj.title || path.parse(prj.finalFile).name).replace(/[\\/:*?"<>|]/g, '_').replace(/\.+/g, (m) => (m.length > 1 ? '_' : m)).replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 120) || 'output';
+          const cloudRoot = path.resolve(cloudDir);
+          const candidateDir = extras.length > 0 ? path.resolve(cloudRoot, safeTitle) : cloudRoot;
+          const targetDir = extras.length > 0 && candidateDir.startsWith(cloudRoot + path.sep) ? candidateDir : cloudRoot;
+          fs.mkdirSync(targetDir, { recursive: true });
+          const dest = path.join(targetDir, path.basename(prj.finalFile));
           fs.copyFileSync(prj.finalFile, dest);
           prj.cloudFile = dest;
-          this.log.add('ok', 'cloud', `已把成片「${prj.title}」自动备份到本地目录`, dest);
+          for (const extra of extras) {
+            try { fs.copyFileSync(extra, path.join(targetDir, path.basename(extra))); } catch { /* ignore */ }
+          }
+          this.log.add(
+            'ok',
+            'cloud',
+            extras.length > 0
+              ? `已把成片「${prj.title}」连同字幕自动归档到本地同名文件夹`
+              : `已把成片「${prj.title}」自动备份到本地目录`,
+            extras.length > 0 ? targetDir : dest
+          );
         } catch (ce) {
           prj.cloudError = String(ce.message || ce);
           this.log.error('cloud', `成片「${prj.title}」备份到本地目录失败`, prj.cloudError);
@@ -488,8 +529,17 @@ class Engine {
     const files = [];
     for (const p of this.state.projects) {
       if (p.finalFile && p.finalFile !== 'composing' && fs.existsSync(p.finalFile)) {
-        const dest = path.join(cloudDir, path.basename(p.finalFile));
+        const extras = [p.subtitleFile, p.burnedVideoFile].filter((f) => f && fs.existsSync(f));
+        const safeTitle = String(p.title || path.parse(p.finalFile).name).replace(/[\\/:*?"<>|]/g, '_').replace(/\.+/g, (m) => (m.length > 1 ? '_' : m)).replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 120) || 'output';
+        const cloudRoot = path.resolve(cloudDir);
+        const candidateDir = extras.length > 0 ? path.resolve(cloudRoot, safeTitle) : cloudRoot;
+        const targetDir = extras.length > 0 && candidateDir.startsWith(cloudRoot + path.sep) ? candidateDir : cloudRoot;
+        fs.mkdirSync(targetDir, { recursive: true });
+        const dest = path.join(targetDir, path.basename(p.finalFile));
         fs.copyFileSync(p.finalFile, dest);
+        for (const extra of extras) {
+          try { fs.copyFileSync(extra, path.join(targetDir, path.basename(extra))); } catch { /* ignore */ }
+        }
         p.cloudFile = dest;
         files.push(dest);
       }
@@ -579,19 +629,29 @@ class Engine {
   createProjects(list, { platform = '', platforms = [], withImage = true, imageOnly = false, lockPlatform = true, strictPlatform = false } = {}) {
     const targetPlatform = platform || (platforms && platforms[0]) || '';
     const globalLock = this.state.settings.lockedPlatform || '';
+    const activeMotion = motionPresets.getPreset(this.state.settings.motionPreset, this.state.settings.customMotionPresets);
     const ids = list.map((it) => {
+      const isImg = it.imageOnly !== undefined ? it.imageOnly : imageOnly;
+      const mergedPrjQc = (!isImg && activeMotion) ? motionPresets.mergeQc(it.qcCriteria || '', activeMotion) : (it.qcCriteria || '');
+      const enhancedShots = (!isImg && activeMotion && Array.isArray(it.shots))
+        ? it.shots.map((sh) => ({
+            ...sh,
+            video_prompt: motionPresets.applyToPrompt(sh.video_prompt || sh.videoPrompt || sh.prompt || '', activeMotion),
+            qcCriteria: motionPresets.mergeQc(sh.qcCriteria || '', activeMotion),
+          }))
+        : it.shots;
       const p = S.createProject({
         title: it.title,
-        shots: it.shots,
+        shots: enhancedShots,
         platform: it.platform || targetPlatform,
         platforms: it.platform ? [it.platform] : (targetPlatform ? [targetPlatform] : platforms),
         withImage: it.withImage !== undefined ? it.withImage : withImage,
-        imageOnly: it.imageOnly !== undefined ? it.imageOnly : imageOnly,
+        imageOnly: isImg,
         cnText: it.cnText || '',
         origScript: it.origScript || '',
         sourceImages: it.sourceImages || [],
         characterProfile: it.characterProfile || '',
-        qcCriteria: it.qcCriteria || '',
+        qcCriteria: mergedPrjQc,
         lockPlatform: it.lockPlatform !== undefined ? it.lockPlatform : lockPlatform,
         strictPlatform: Boolean(it.strictPlatform !== undefined ? it.strictPlatform : (strictPlatform || globalLock)),
         sheetUrl: it.sheetUrl || '',
@@ -732,6 +792,7 @@ class Engine {
         }
       } else {
         const used = shot.visualRetries || 0;
+        const maxRetries = Math.max(0, Math.min(5, Number.isFinite(Number(this.state.settings.maxVisualRetries)) ? Number(this.state.settings.maxVisualRetries) : 2));
         const kindTag = qc.physicsOk === false
           ? '[物理穿帮拦截]'
           : qc.animated === false
@@ -739,15 +800,15 @@ class Engine {
             : qc.matchesRequirement === false
               ? '[未达老板要求]'
               : '[人物/画质拦截]';
-        if (used < 2) {
+        if (used < maxRetries) {
           shot.visualRetries = used + 1;
           const note = qc.revisionNote || qc.reason || 'Keep exact same character face, clothing, realistic physics and vivid natural motion.';
           const cleanRewrite = qc.rewrittenPrompt && qc.rewrittenPrompt.length >= 24 ? qc.rewrittenPrompt : undefined;
           S.reject(this.state, shot.id, `${kindTag}[AI质检 ${qc.score}/10] ${qc.reason} — ${note}`, cleanRewrite);
-          this.log.add('warn', 'qc', `AI 视觉${modeTag}审片${kindTag}（${qc.score}/10 · ${qc.reason}）：${label} 已${cleanRewrite ? '由 AI 干净重写无冲突提示词并' : '自动写入纠偏意见'}退回重拍（第 ${shot.visualRetries}/2 次）`);
+          this.log.add('warn', 'qc', `AI 视觉${modeTag}审片${kindTag}（${qc.score}/10 · ${qc.reason}）：${label} 已${cleanRewrite ? '由 AI 干净重写无冲突提示词并' : '自动写入纠偏意见'}退回重拍（第 ${shot.visualRetries}/${maxRetries} 次）`);
         } else {
-          this.log.add('warn', 'qc', `AI 视觉复检 2 次仍未达标${kindTag}（${qc.score}/10 · ${qc.reason}）：${label} 已保留在质检台等待队长/人工拍板，绝不放行上云`);
-          this.onIncident({ kind: 'visual_qc_failed', platform: prj.platform, message: `${label} 连续 2 次未通过 AI 视觉质检（${kindTag} ${qc.score}/10 · ${qc.reason}），请队长亲自用 reject_shot 重新导演并改写提示词，或向老板汇报确认！` });
+          this.log.add('warn', 'qc', `AI 视觉复检达到预算上限（${maxRetries} 次）仍未达标${kindTag}（${qc.score}/10 · ${qc.reason}）：${label} 已保留在质检台等待队长/人工拍板，绝不继续烧积分`);
+          this.onIncident({ kind: 'visual_qc_failed', platform: prj.platform, message: `${label} 已达最大自动返工上限（${maxRetries} 次）仍未通过 AI 视觉质检（${kindTag} ${qc.score}/10 · ${qc.reason}），已止损留在质检台，请队长改写提示词或向老板汇报确认！` });
         }
       }
       this.save();

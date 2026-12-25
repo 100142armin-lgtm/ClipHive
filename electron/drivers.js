@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const ffmpegMgr = require('./ffmpegManager');
+const postProcess = require('./postProcess');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const resolveFfmpeg = (bin) => (bin && bin !== 'ffmpeg' ? bin : ffmpegMgr.getFfmpegBin());
@@ -338,8 +339,66 @@ async function capturePageSnapshot(win) {
   }
 }
 
+function moveFileSafe(src, dest) {
+  if (!src || !fs.existsSync(src)) return null;
+  if (path.resolve(src) === path.resolve(dest)) return dest;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.renameSync(src, dest);
+  } catch {
+    fs.copyFileSync(src, dest);
+    try { fs.unlinkSync(src); } catch { /* ignore */ }
+  }
+  return dest;
+}
+
+function sanitizeFolderSegment(rawName) {
+  const cleaned = String(rawName || '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\.+/g, (m) => (m.length > 1 ? '_' : m))
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 120);
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : 'output';
+}
+
+/** 若本次成片附带 .srt 字幕或硬烧录字幕版，自动归档至同名子文件夹（单成片无字幕则留在 exports 根目录；严防路径穿越） */
+function bundleComposeOutputs({ finalFile, subtitleFile = null, burnedVideoFile = null, safeTitle, exportsDir }) {
+  const hasSrt = Boolean(subtitleFile && fs.existsSync(subtitleFile));
+  const hasBurned = Boolean(burnedVideoFile && fs.existsSync(burnedVideoFile));
+  if (!hasSrt && !hasBurned) {
+    return {
+      finalFile,
+      subtitleFile: null,
+      burnedVideoFile: null,
+      bundledDir: null,
+    };
+  }
+  const folderName = sanitizeFolderSegment(safeTitle || (finalFile ? path.parse(finalFile).name : 'output'));
+  const rootAbs = path.resolve(exportsDir);
+  const bundleDir = path.resolve(rootAbs, folderName);
+  if (!bundleDir.startsWith(rootAbs + path.sep)) {
+    throw new Error('归档目录路径校验失败');
+  }
+  fs.mkdirSync(bundleDir, { recursive: true });
+  const movedFinal = finalFile && fs.existsSync(finalFile)
+    ? moveFileSafe(finalFile, path.join(bundleDir, path.basename(finalFile)))
+    : finalFile;
+  const movedSrt = hasSrt
+    ? moveFileSafe(subtitleFile, path.join(bundleDir, path.basename(subtitleFile)))
+    : null;
+  const movedBurned = hasBurned
+    ? moveFileSafe(burnedVideoFile, path.join(bundleDir, path.basename(burnedVideoFile)))
+    : null;
+  return {
+    finalFile: movedFinal,
+    subtitleFile: movedSrt,
+    burnedVideoFile: movedBurned,
+    bundledDir: bundleDir,
+  };
+}
+
 /** 真实驱动：由 main 进程注入各平台网页适配器（adapters/*.js）。 */
-function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null } = {}) {
+function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, alignSubtitlesFn = null } = {}) {
   return {
     async generate({ account, project = null, stage, shot, dataDir, aspectRatio = '9:16', showWindow = false, onStep = () => {}, isCancelled = () => false }) {
       const ad = adapters[account.platform];
@@ -396,7 +455,7 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null } =
       }
       return res;
     },
-    async compose({ project, dataDir }) {
+    async compose({ project, dataDir, settings = {}, log = () => {} }) {
       const safeTitle = project.title.replace(/[\\/:*?"<>|]/g, '_');
       if (project.imageOnly || project.shots.every((s) => s.imageOnly)) {
         const latestImg = project.shots.map((s) => s.versions.filter((v) => v.stage === 'image').pop()).filter(Boolean).pop();
@@ -407,15 +466,52 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null } =
         fs.copyFileSync(latestImg.file, out);
         return out;
       }
-      const files = project.shots.map((s) => s.versions.filter((v) => v.stage === 'video').pop().file);
+      const clips = project.shots.map((s) => ({
+        file: s.versions.filter((v) => v.stage === 'video').pop().file,
+        voiceover: s.voiceover || '',
+      }));
+      const files = clips.map((c) => c.file);
       const out = path.join(dataDir, 'exports', `${safeTitle}.mp4`);
       fs.mkdirSync(path.dirname(out), { recursive: true });
-      if (files.length > 1 && ensureFfmpegFn) {
+      const wantTrim = Boolean(settings && settings.trimBreath);
+      const subMode = settings && ['srt', 'dual'].includes(settings.subtitleMode) ? settings.subtitleMode : 'off';
+      if ((files.length > 1 || wantTrim || subMode !== 'off') && ensureFfmpegFn) {
         await ensureFfmpegFn().catch(() => {});
       }
-      return ffmpegConcat(files, out);
+      if (!wantTrim && subMode === 'off') {
+        return ffmpegConcat(files, out);
+      }
+      const ppRes = await postProcess.composeWithPostProcess({
+        clips,
+        outFile: out,
+        options: { trimBreath: wantTrim, subtitleMode: subMode },
+        dataDir,
+        concatFn: (clipFiles, dest) => ffmpegConcat(clipFiles, dest),
+        alignFn: alignSubtitlesFn,
+        log,
+      });
+      const srtItem = ppRes.extras.find((x) => x.kind === 'srt');
+      const burnedItem = ppRes.extras.find((x) => x.kind === 'burned');
+      const bundled = bundleComposeOutputs({
+        finalFile: ppRes.finalFile,
+        subtitleFile: srtItem ? srtItem.file : null,
+        burnedVideoFile: burnedItem ? burnedItem.file : null,
+        safeTitle,
+        exportsDir: path.join(dataDir, 'exports'),
+      });
+      const notes = [...(ppRes.notes || [])];
+      if (bundled.bundledDir) {
+        notes.push(`已自动归档至同名文件夹「${path.basename(bundled.bundledDir)}」`);
+      }
+      return {
+        finalFile: bundled.finalFile,
+        subtitleFile: bundled.subtitleFile,
+        burnedVideoFile: bundled.burnedVideoFile,
+        bundledDir: bundled.bundledDir,
+        postProcessNotes: notes,
+      };
     },
   };
 }
 
-module.exports = { demoDriver, makeRealDriver, ffmpegConcat, extractTailFrame, autoProbeMedia, checkVideoMotion, buildComparisonGrid, buildQcVideoPreview, buildReversePromptVideo, probeClipMeta };
+module.exports = { demoDriver, makeRealDriver, bundleComposeOutputs, ffmpegConcat, extractTailFrame, autoProbeMedia, checkVideoMotion, buildComparisonGrid, buildQcVideoPreview, buildReversePromptVideo, probeClipMeta };

@@ -260,26 +260,31 @@ async function readQuota(win) {
         })()`).catch(() => '');
         const parsed2 = parseQuotaText(txt2);
         const finalQ = parsed2.usedPercent !== null ? parsed2 : parsed;
-        // 趁设置弹窗开着，顺手提取 Muse 账号真实头像与昵称（关闭弹窗后再抓容易漏掉）
+        // 趁设置弹窗开着，顺手提取 Muse 账号真实头像与昵称（同时扫描弹窗与侧边栏账户区，排除对话正文 AI 生成图）
         const prof = await page.eval(`(() => {
           let displayName = '';
-          let avatarUrl = '';
+          const avatarUrls = [];
           const visible = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
-          const dlg = Array.from(document.querySelectorAll(${JSON.stringify(SEL.dialog)})).find(visible) || document.body;
-          const imgs = Array.from(dlg.querySelectorAll('img')).filter((i) => {
-            const r = i.getBoundingClientRect();
-            const s = i.currentSrc || i.src || '';
-            return r.width >= 20 && r.width <= 120 && Math.abs(r.width - r.height) <= 14 && /^https?:|^data:image/i.test(s) && !/logo|favicon|emoji/i.test(s + ' ' + (i.alt || ''));
-          });
-          if (imgs.length) avatarUrl = imgs[0].currentSrc || imgs[0].src || '';
-          const lines = (dlg.innerText || '').split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
+          const dlg = Array.from(document.querySelectorAll(${JSON.stringify(SEL.dialog)})).find(visible);
+          const scanRoots = [dlg, document.querySelector('nav, aside, [data-testid="hatch-dock-more"]'), document.body].filter(Boolean);
+          for (const root of scanRoots) {
+            for (const i of Array.from(root.querySelectorAll('img'))) {
+              if (i.closest && i.closest('div[class*="hatch-agent-bubble-bg"], article')) continue;
+              const r = i.getBoundingClientRect();
+              const s = i.currentSrc || i.src || '';
+              if (r.width >= 18 && r.width <= 120 && Math.abs(r.width - r.height) <= 16 && /^https?:|^data:image\\//i.test(s) && !/^data:image\\/svg/i.test(s) && !/logo|favicon|emoji|mascot/i.test(s + ' ' + (i.alt || ''))) {
+                if (!avatarUrls.includes(s)) avatarUrls.push(s);
+              }
+            }
+          }
+          const lines = ((dlg && dlg.innerText) || '').split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
           const emailIdx = lines.findIndex((l) => /@/.test(l));
           if (emailIdx > 0 && lines[emailIdx - 1].length >= 2 && lines[emailIdx - 1].length <= 32 && !/设置|setting|account|账号|账户|使用情况|usage|profile/i.test(lines[emailIdx - 1])) {
             displayName = lines[emailIdx - 1];
           }
-          return { displayName, avatarUrl };
+          return { displayName, avatarUrl: avatarUrls[0] || '', avatarUrls };
         })()`).catch(() => null);
-        if (prof && (prof.displayName || prof.avatarUrl)) finalQ._profile = prof;
+        if (prof && (prof.displayName || prof.avatarUrl || (prof.avatarUrls && prof.avatarUrls.length))) finalQ._profile = prof;
         return finalQ;
       }
       await sleep(300);

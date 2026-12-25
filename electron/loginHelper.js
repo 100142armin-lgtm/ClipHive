@@ -40,15 +40,28 @@ function autofillScript({ email, password, totpCode, remainSec, force = false })
   })()`;
 }
 
-function overlayScript({ platformName, email = '', hasTotp = false, hasPassword = false }) {
+function overlayScript({ platformName, email = '', hasTotp = false, hasPassword = false, loggedIn = false }) {
   return `(()=>{
-    if(document.getElementById('__hive_bar'))return;
+    const existing=document.getElementById('__hive_bar');
+    const isLoggedIn=${JSON.stringify(!!loggedIn)};
+    if(existing){
+      if(isLoggedIn && existing.dataset.hiveLoggedIn!=='1'){
+        existing.dataset.hiveLoggedIn='1';
+        existing.style.borderColor='#3ddc97';
+        const m=document.getElementById('__hive_msg');
+        if(m){m.style.color='#3ddc97';m.textContent='🎉 已自动识别登录成功！可直接点右上角 × 关窗';}
+        const b=document.getElementById('__hive_done_btn');
+        if(b){b.textContent='✅ 已自动识别上线 · 点此收起窗口';}
+      }
+      return;
+    }
     const mk=(tag,css,txt)=>{const el=document.createElement(tag);if(css)el.style.cssText=css;if(txt!=null)el.textContent=txt;return el;};
-    const bar=mk('div','position:fixed;left:16px;bottom:16px;z-index:2147483647;background:#0b1020;color:#e8f0ff;border:1.5px solid #19d3ff;border-radius:14px;padding:12px 14px;font:13px/1.45 "Microsoft YaHei",sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.55);width:310px;box-sizing:border-box');
+    const bar=mk('div','position:fixed;left:16px;bottom:16px;z-index:2147483647;background:#0b1020;color:#e8f0ff;border:1.5px solid '+(isLoggedIn?'#3ddc97':'#19d3ff')+';border-radius:14px;padding:12px 14px;font:13px/1.45 "Microsoft YaHei",sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.55);width:316px;box-sizing:border-box');
     bar.id='__hive_bar';
+    if(isLoggedIn)bar.dataset.hiveLoggedIn='1';
 
     const head=mk('div','display:flex;align-items:center;gap:6px;margin-bottom:8px');
-    const title=mk('div','flex:1;font-weight:700;font-size:13px;color:#19d3ff',${JSON.stringify('ClipHive 登录 · ' + platformName)});
+    const title=mk('div','flex:1;font-weight:700;font-size:13px;color:'+(isLoggedIn?'#3ddc97':'#19d3ff'),${JSON.stringify('ClipHive 登录 · ' + platformName)});
     const sideBtn=mk('button','background:transparent;border:1px solid #25335f;color:#8fa3d4;border-radius:6px;padding:2px 6px;cursor:pointer;font-size:12px','⇄');
     sideBtn.title='左右移动面板（避免遮挡网页按钮）';
     let onLeft=true;
@@ -65,7 +78,10 @@ function overlayScript({ platformName, email = '', hasTotp = false, hasPassword 
       eRow.appendChild(eTxt);eRow.appendChild(cpBtn);body.appendChild(eRow);
     }
 
-    const msg=mk('div','min-height:18px;margin-bottom:8px;color:#3ddc97;font-size:12px;font-weight:600',${JSON.stringify(hasPassword ? '正在检测输入框并自动填表…' : '请直接在网页登录你的账号，完成后点下方绿按钮')});
+    const initMsg=isLoggedIn
+      ? '🎉 已自动识别登录成功！可直接点右上角 × 关窗'
+      : ${JSON.stringify(hasPassword ? '正在检测输入框并自动填表…（登录成功会自动识别）' : '请在网页完成登录，软件会自动检测上线（无需强点按钮）')};
+    const msg=mk('div','min-height:18px;margin-bottom:8px;color:#3ddc97;font-size:12px;font-weight:600',initMsg);
     msg.id='__hive_msg';body.appendChild(msg);
 
     if(${JSON.stringify(!!hasTotp)}){
@@ -83,8 +99,9 @@ function overlayScript({ platformName, email = '', hasTotp = false, hasPassword 
       tRow.appendChild(tLbl);tRow.appendChild(tVal);tRow.appendChild(tBtn);body.appendChild(tRow);
     }
 
-    const done=mk('button','width:100%;padding:9px;border-radius:8px;border:0;background:#3ddc97;color:#001a0e;font-weight:800;cursor:pointer;font-size:13px','✅ 我已登录完成（自动抓头像并保存）');
-    done.onclick=()=>{msg.style.color='#19d3ff';msg.textContent='⏳ 正在保存会话并读取头像昵称…';console.log('__HIVE_CMD__:done');};
+    const done=mk('button','width:100%;padding:9px;border-radius:8px;border:0;background:#3ddc97;color:#001a0e;font-weight:800;cursor:pointer;font-size:13px',isLoggedIn?'✅ 已自动识别上线 · 点此收起窗口':'✅ 我已登录完成（或直接关窗自动识别）');
+    done.id='__hive_done_btn';
+    done.onclick=()=>{msg.style.color='#19d3ff';msg.textContent='⏳ 正在保存会话并读取头像与额度…';console.log('__HIVE_CMD__:done');};
     body.appendChild(done);
 
     const tools=mk('div','display:flex;gap:6px;margin-top:8px');
@@ -97,7 +114,7 @@ function overlayScript({ platformName, email = '', hasTotp = false, hasPassword 
     }
     tools.appendChild(bHome);body.appendChild(tools);
 
-    const tip=mk('div','color:#8fa3d4;font-size:11px;margin-top:7px','本窗口拥有独立隔离缓存，只需手动登录一次即可永久保持在线，软件不存储你的密码。');
+    const tip=mk('div','color:#8fa3d4;font-size:11px;margin-top:7px','本窗口拥有独立隔离缓存，登录成功后软件会自动识别上线，直接关窗也能保存会话。');
     body.appendChild(tip);
 
     bar.appendChild(body);
@@ -106,4 +123,87 @@ function overlayScript({ platformName, email = '', hasTotp = false, hasPassword 
   })()`;
 }
 
-module.exports = { autofillScript, overlayScript };
+/** 在账号登录窗口内纯只读检测是否已完成登录（供轮询自动识别 + 关窗前最后一次兜底检测，零点击零干扰） */
+function detectLoggedInScript(platform = '') {
+  return `((plat) => {
+    try {
+      const href = String(location.href || '');
+      const host = String(location.hostname || '').toLowerCase();
+      const pathname = String(location.pathname || '').toLowerCase();
+      if (!/^https?:/i.test(href)) return { loggedIn: false, reason: 'not_http' };
+      // 仍在第三方或官方登录/鉴权页面时直接返回 false
+      if (/accounts\\.google\\.com|login\\.live\\.com|appleid\\.apple\\.com|auth0\\.com/i.test(host)) {
+        return { loggedIn: false, reason: 'auth_host' };
+      }
+      if (/\\/(?:login|signin|sign-in|signup|sign-up|oauth|sso|servicelogin)(?:\\/|$|\\?)/i.test(pathname)) {
+        return { loggedIn: false, reason: 'auth_path' };
+      }
+      const bar = document.getElementById('__hive_bar');
+      const vis = (el) => {
+        if (!el || (bar && bar.contains(el))) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = getComputedStyle(el);
+        return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || 1) > 0;
+      };
+      // 页面上若还挂着可见的密码/邮箱/验证码输入框，说明尚未登录完成
+      const hasLoginForm = Array.from(document.querySelectorAll('input[type="password"], input[autocomplete="one-time-code"], input#identifierId, input[aria-label="Mobile number or email"]')).some(vis);
+      if (hasLoginForm) return { loggedIn: false, reason: 'login_form' };
+
+      if (plat === 'muse') {
+        if (!/muse\\.ai$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const bodyTxt = (document.body ? document.body.innerText : '').slice(0, 1200);
+        if (/log in or create an account|continue with email|sign in to muse/i.test(bodyTxt) && !document.querySelector('[data-testid="hatch-dock-more"]')) {
+          return { loggedIn: false, reason: 'muse_login_gate' };
+        }
+        const ok = Boolean(
+          document.querySelector('[data-testid="hatch-dock-more"]') ||
+          document.querySelector('[data-hatch-shell-hydration-state]') ||
+          Array.from(document.querySelectorAll('textarea')).some(vis)
+        );
+        return { loggedIn: ok, reason: ok ? 'muse_ready' : 'muse_loading' };
+      }
+
+      if (plat === 'flow') {
+        if (!/(?:flow\\.google\\.com|labs\\.google)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const hasAccountUi = Boolean(
+          document.querySelector('flow-header-user-icon') ||
+          Array.from(document.querySelectorAll('button, a')).some((el) => vis(el) && /Google\\s*(?:帳戶|账号|Account)|帳戶詳細資料|账户详细信息|Account details/i.test(el.getAttribute('aria-label') || ''))
+        );
+        const hasComposer = Array.from(document.querySelectorAll('div.ProseMirror[contenteditable="true"], textarea[placeholder]')).some(vis);
+        const signInBtn = Array.from(document.querySelectorAll('a, button')).some((b) => vis(b) && /^(?:sign in|登入|登录)$/i.test((b.innerText || '').trim()));
+        const ok = (hasAccountUi || hasComposer) && !signInBtn;
+        return { loggedIn: ok, reason: ok ? 'flow_ready' : 'flow_waiting' };
+      }
+
+      if (plat === 'vids') {
+        if (!/docs\\.google\\.com$/i.test(host) || !/^\\/videos\\//i.test(pathname)) return { loggedIn: false, reason: 'wrong_host' };
+        const hasAccountUi = Array.from(document.querySelectorAll('a, button')).some((el) => vis(el) && /Google\\s*(?:帳戶|账号|Account)/i.test(el.getAttribute('aria-label') || ''));
+        const ok = hasAccountUi || Boolean(document.querySelector('#docs-titlebar-container, [role="application"]'));
+        return { loggedIn: ok, reason: ok ? 'vids_ready' : 'vids_waiting' };
+      }
+
+      if (plat === 'dola') {
+        if (!/(?:dola\\.com|ciciai\\.com)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const signInBtn = Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:sign in|log in|登录|登入)$/i.test((b.innerText || '').trim()));
+        const hasInput = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some(vis);
+        const ok = hasInput && !signInBtn;
+        return { loggedIn: ok, reason: ok ? 'dola_ready' : 'dola_waiting' };
+      }
+
+      if (plat === 'vidu') {
+        if (!/vidu\\.(?:com|cn)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const signInBtn = Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:sign in|log in|登录|登入|登录\\/注册)$/i.test((b.innerText || '').trim()));
+        const hasUi = Array.from(document.querySelectorAll('textarea, [class*="credit" i], [class*="avatar" i]')).some(vis);
+        const ok = hasUi && !signInBtn;
+        return { loggedIn: ok, reason: ok ? 'vidu_ready' : 'vidu_waiting' };
+      }
+
+      return { loggedIn: false, reason: 'unknown_platform' };
+    } catch {
+      return { loggedIn: false, reason: 'error' };
+    }
+  })(${JSON.stringify(String(platform || ''))})`;
+}
+
+module.exports = { autofillScript, overlayScript, detectLoggedInScript };

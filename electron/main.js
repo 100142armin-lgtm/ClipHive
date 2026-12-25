@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, safeStorage, shell, dialog, clipboard, screen, net, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, session, safeStorage, shell, dialog, clipboard, screen, net, nativeImage, Menu } = require('electron');
 const fs = require('fs');
 const http = require('http');
 const crypto = require('crypto');
@@ -10,13 +10,17 @@ const { startApi } = require('./apiServer');
 const { PLATFORMS, byId } = require('./platforms');
 const llm = require('./llm');
 const { generateTotp } = require('./totp');
-const { autofillScript, overlayScript } = require('./loginHelper');
+const { autofillScript, overlayScript, detectLoggedInScript } = require('./loginHelper');
 const sheet = require('./sheetImporter');
 const multiLauncher = require('./multiLauncher');
 const commander = require('./commanderProtocol');
 const gdrive = require('./gdriveUpload');
 const socialExtractor = require('./socialExtractor');
 const ffmpegMgr = require('./ffmpegManager');
+const motionPresets = require('./motionPresets');
+const selectorMgr = require('./selectorManager');
+const visionLocator = require('./visionLocator');
+const teamBundle = require('./teamBundle');
 const updater = require('./updater');
 const pkg = require('../package.json');
 const { ActivityLog } = require('./activityLog');
@@ -132,15 +136,63 @@ async function dumpWindowDom(win, platformId) {
   return { outFile, frameCount: frameDumps.length, totalControls: frameDumps.reduce((t, x) => t + x.count, 0) };
 }
 
-/** 把任意光栅头像 Buffer 压缩成 96x96 轻量 JPEG DataURL（~4KB，绝不因原图 >80KB 被丢弃，离线永久可用） */
+/** 像素级空心装饰环检测：Google One / AI Pro 的彩色光环中心 40%×40% 全是透明像素，绝不能当头像存！ */
+function isHollowRingImage(img) {
+  try {
+    if (!img || img.isEmpty() || typeof img.toBitmap !== 'function') return false;
+    const sz = img.getSize();
+    if (!sz || sz.width < 16 || sz.height < 16) return false;
+    const bmp = img.toBitmap(); // Electron BGRA 4 bytes/pixel
+    if (!bmp || bmp.length < sz.width * sz.height * 4) return false;
+    const x0 = Math.floor(sz.width * 0.3);
+    const x1 = Math.ceil(sz.width * 0.7);
+    const y0 = Math.floor(sz.height * 0.3);
+    const y1 = Math.ceil(sz.height * 0.7);
+    let total = 0;
+    let transparent = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const a = bmp[(y * sz.width + x) * 4 + 3];
+        total++;
+        if (a < 24) transparent++;
+      }
+    }
+    return total > 0 && (transparent / total) >= 0.8;
+  } catch {
+    return false;
+  }
+}
+
+/** 检查已存头像是否需要自动重抓（空头像 / 旧 JPEG 黑底头像 / 之前误抓的 Google AI Pro 空心光环） */
+function shouldRefreshStoredAvatar(avatarDataUrl) {
+  if (!avatarDataUrl) return true;
+  if (/^data:image\/jpeg/i.test(avatarDataUrl)) return true;
+  if (/^data:image\/png;base64,/i.test(avatarDataUrl) && nativeImage && typeof nativeImage.createFromBuffer === 'function') {
+    try {
+      const buf = Buffer.from(avatarDataUrl.slice(avatarDataUrl.indexOf(',') + 1), 'base64');
+      const img = nativeImage.createFromBuffer(buf);
+      if (img && !img.isEmpty() && isHollowRingImage(img)) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
+/** 把任意光栅头像 Buffer 压缩成 96x96 轻量 PNG DataURL（完整保留透明 Alpha 通道 + 自动拦截 Google 空心光环叠加层！） */
 function compressAvatarBuffer(buf, mime = '') {
   if (!buf || buf.length < 100 || buf.length > 2 * 1024 * 1024) return '';
   try {
     if (nativeImage && typeof nativeImage.createFromBuffer === 'function') {
       const img = nativeImage.createFromBuffer(buf);
       if (img && !img.isEmpty()) {
+        if (isHollowRingImage(img)) return '';
         const sz = img.getSize();
         const scaled = (sz.width > 96 || sz.height > 96) ? img.resize({ width: 96, height: 96, quality: 'good' }) : img;
+        if (isHollowRingImage(scaled)) return '';
+        const png = scaled.toPNG();
+        if (png && png.length > 100 && png.length <= 90000) {
+          return `data:image/png;base64,${png.toString('base64')}`;
+        }
+        // 极少数复杂照片 PNG 超 90KB 时才回退 JPEG
         const jpg = scaled.toJPEG(85);
         if (jpg && jpg.length > 100 && jpg.length <= 60000) {
           return `data:image/jpeg;base64,${jpg.toString('base64')}`;
@@ -154,105 +206,132 @@ function compressAvatarBuffer(buf, mime = '') {
   return '';
 }
 
-/** 从已登录的平台窗口自动抓取账号真实昵称与头像（支持 img / googleusercontent / CSS background-image，并压缩为轻量 DataURL） */
+/** 从已登录的平台窗口自动抓取账号真实昵称与头像（精准绕开 Google AI Pro 空心装饰环，支持多候选逐一校验，并压缩为轻量 DataURL） */
 async function extractWindowProfile(win, platform = '', hintProfile = null) {
   if (!win || win.isDestroyed()) return { displayName: '', avatar: '' };
   try {
     const raw = await win.webContents.executeJavaScript(`(() => {
       let displayName = '';
-      let avatarUrl = '';
+      const candidates = [];
+      const seen = new Set();
+      const isDecorRing = (u, alt = '') => {
+        const s = String(u || '') + ' ' + String(alt || '');
+        return /gstatic\\.com\\/.*(?:ring|border|badge|googleone|google_one|pro_ring|halo|g1_|og_)|(?:^|[/_-])(?:ring|halo|border|frame|badge|overlay)(?:[/_.-]|$)|logo|brand|favicon|emoji|sticker|mascot|spinner|loading/i.test(s);
+      };
+      const pushUrl = (u, priority = 10, alt = '') => {
+        const s = String(u || '').trim();
+        if (!s || !/^https?:|^data:image\\//i.test(s) || /^data:image\\/svg/i.test(s)) return;
+        if (isDecorRing(s, alt)) return;
+        if (seen.has(s)) return;
+        seen.add(s);
+        // 真实 Google 头像照片（lh3.googleusercontent.com/a/ 或 /ogw/）绝对最高优先级
+        let p = priority;
+        if (/lh\\d+\\.googleusercontent\\.com\\/(?:a|ogw|a-)\\b/i.test(s)) p += 100;
+        else if (/googleusercontent\\.com/i.test(s)) p += 60;
+        else if (/gstatic\\.com/i.test(s)) p -= 50;
+        candidates.push({ url: s, p });
+      };
       const cleanBgUrl = (el) => {
         if (!el) return '';
         const bg = getComputedStyle(el).backgroundImage || '';
         const m = /url\\(["']?(https?:[^"')]+|data:image\\/[^"')]+)["']?\\)/i.exec(bg);
         return m && m[1] ? m[1] : '';
       };
-      // 1. Google 系（Flow / Vids）：从右上角 Google 帳戶 图标或任意 googleusercontent 头像读取真实昵称与头像
-      const gNodes = Array.from(document.querySelectorAll('flow-header-user-icon, [aria-label*="Google 帳戶"], [aria-label*="Google 账号"], [aria-label*="Google Account" i]'));
+      // 1. Google 系（Flow / Vids）：扫描账号按钮内部所有 img 与背景图（严防只拿第 1 个 img 抓到 AI Pro 彩色空心环！）
+      const gNodes = Array.from(document.querySelectorAll('flow-header-user-icon, [aria-label*="Google 帳戶"], [aria-label*="Google 账号"], [aria-label*="Google Account" i], a[href*="SignOutOptions"], button[aria-label*="帳戶詳細資料"], button[aria-label*="Account details" i]'));
       for (const gBtn of gNodes) {
         const al = (gBtn.getAttribute('aria-label') || (gBtn.querySelector('[aria-label]') && gBtn.querySelector('[aria-label]').getAttribute('aria-label')) || '').replace(/\\s+/g, ' ').trim();
         if (!displayName) {
           const m = /(?:Google\\s*(?:帳戶|账号|Account))[：:\\s]+([^(\\n,]+)/i.exec(al);
           if (m && m[1]) displayName = m[1].trim();
         }
-        if (!avatarUrl) {
-          const gImg = gBtn.querySelector('img');
-          if (gImg && (gImg.currentSrc || gImg.src) && /^https?:|^data:image\\//i.test(gImg.currentSrc || gImg.src)) {
-            avatarUrl = gImg.currentSrc || gImg.src;
-          } else {
-            const bgEl = gBtn.matches('[style*="url"]') ? gBtn : gBtn.querySelector('[style*="url"], div, span');
-            const bgU = cleanBgUrl(gBtn) || cleanBgUrl(bgEl);
-            if (bgU) avatarUrl = bgU;
+        for (const gImg of Array.from(gBtn.querySelectorAll('img'))) {
+          pushUrl(gImg.currentSrc || gImg.src || '', 80, (gImg.alt || '') + ' ' + (gImg.className || ''));
+        }
+        pushUrl(cleanBgUrl(gBtn), 70, gBtn.className || '');
+        for (const sub of Array.from(gBtn.querySelectorAll('[style*="url"], div, span')).slice(0, 20)) {
+          pushUrl(cleanBgUrl(sub), 70, sub.className || '');
+        }
+      }
+      // 1.5 Google 头像全页扫描兜底：收集页面上所有 googleusercontent.com 头像图（含隐藏/不同尺寸的真实照片）
+      for (const i of Array.from(document.querySelectorAll('img'))) {
+        const s = i.currentSrc || i.src || '';
+        if (/googleusercontent\\.com|lh\\d+\\.google/i.test(s)) {
+          const r = i.getBoundingClientRect();
+          if ((r.width === 0 && r.height === 0) || (r.width >= 16 && r.width <= 160 && Math.abs(r.width - r.height) <= 20)) {
+            pushUrl(s, 75, (i.alt || '') + ' ' + (i.className || ''));
           }
         }
       }
-      // 1.5 Google 头像强兜底：直接匹配页面任意 googleusercontent.com 头像图（不局限于特定组件名）
-      if (!avatarUrl) {
-        const gImg = Array.from(document.querySelectorAll('img')).find((i) => {
-          const r = i.getBoundingClientRect();
-          const s = i.currentSrc || i.src || '';
-          return r.width >= 18 && r.width <= 120 && /googleusercontent\\.com|lh\\d+\\.google/i.test(s);
-        });
-        if (gImg) avatarUrl = gImg.currentSrc || gImg.src || '';
-      }
-      // 2. 通用平台（Muse AI / Dola / Vidu）：找页面角落、设置面板或账户区域的用户头像与昵称
-      if (!avatarUrl) {
-        const imgs = Array.from(document.querySelectorAll('img')).filter((i) => {
-          const r = i.getBoundingClientRect();
-          const s = (i.currentSrc || i.src || '');
-          const st = getComputedStyle(i);
-          const isRound = parseFloat(st.borderRadius) >= 12 || (st.borderRadius || '').includes('%');
-          const alt = ((i.alt || '') + ' ' + (i.className || '') + ' ' + ((i.parentElement && (i.parentElement.getAttribute('aria-label') || i.parentElement.getAttribute('data-testid'))) || '')).toLowerCase();
-          return r.width >= 20 && r.width <= 96 && Math.abs(r.width - r.height) <= 14
-            && /^https?:|^data:image\\//i.test(s)
-            && !/logo|brand|favicon|emoji|sticker/i.test(s + ' ' + alt)
-            && (/googleusercontent|avatar|profile|user|account|photo|gravatar/i.test(s) || /avatar|profile|account|user|帳戶|账号|頭像|头像/i.test(alt) || isRound);
-        });
-        const best = imgs.find((i) => /googleusercontent|lh\\d+\\.|avatar|profile/i.test(i.currentSrc || i.src || '')) || imgs[0];
-        if (best) {
-          avatarUrl = best.currentSrc || best.src || '';
-          if (!displayName) {
-            const pTxt = ((best.alt || '') || (best.parentElement && (best.parentElement.getAttribute('aria-label') || best.parentElement.innerText)) || '').replace(/\\s+/g, ' ').trim();
-            if (pTxt && pTxt.length >= 2 && pTxt.length <= 36 && !/@/.test(pTxt) && !/avatar|profile|icon|logo|image/i.test(pTxt)) {
-              displayName = pTxt;
-            }
+      // 2. 通用平台（Muse AI / Dola / Vidu）：找页面角落、侧栏、设置面板或账户区域的用户头像与昵称（避开聊天正文 AI 生成图）
+      const imgs = Array.from(document.querySelectorAll('img')).filter((i) => {
+        if (i.closest && i.closest('div[class*="hatch-agent-bubble-bg"], article, main [data-testid*="message"]')) return false;
+        const r = i.getBoundingClientRect();
+        const s = (i.currentSrc || i.src || '');
+        const st = getComputedStyle(i);
+        const isRound = parseFloat(st.borderRadius) >= 12 || (st.borderRadius || '').includes('%');
+        const alt = ((i.alt || '') + ' ' + (i.className || '') + ' ' + ((i.parentElement && (i.parentElement.getAttribute('aria-label') || i.parentElement.getAttribute('data-testid'))) || '')).toLowerCase();
+        return r.width >= 18 && r.width <= 112 && Math.abs(r.width - r.height) <= 16
+          && /^https?:|^data:image\\//i.test(s)
+          && !isDecorRing(s, alt)
+          && (/googleusercontent|avatar|profile|user|account|photo|gravatar|fbcdn|scontent/i.test(s) || /avatar|profile|account|user|帳戶|账号|頭像|头像/i.test(alt) || isRound);
+      });
+      for (const im of imgs) {
+        const s = im.currentSrc || im.src || '';
+        const boost = /avatar|profile|fbcdn|scontent|gravatar/i.test(s) ? 55 : 25;
+        pushUrl(s, boost, im.alt || '');
+        if (!displayName) {
+          const pTxt = ((im.alt || '') || (im.parentElement && (im.parentElement.getAttribute('aria-label') || im.parentElement.innerText)) || '').replace(/\\s+/g, ' ').trim();
+          if (pTxt && pTxt.length >= 2 && pTxt.length <= 36 && !/@/.test(pTxt) && !/avatar|profile|icon|logo|image/i.test(pTxt)) {
+            displayName = pTxt;
           }
         }
       }
       // 3. CSS background-image 圆形头像兜底
-      if (!avatarUrl) {
-        const bgCand = Array.from(document.querySelectorAll('div, span, a, button')).find((el) => {
-          const r = el.getBoundingClientRect();
-          if (r.width < 20 || r.width > 96 || Math.abs(r.width - r.height) > 12) return false;
-          const st = getComputedStyle(el);
-          const isRound = parseFloat(st.borderRadius) >= 12 || (st.borderRadius || '').includes('%');
-          if (!isRound) return false;
-          const u = cleanBgUrl(el);
-          return Boolean(u && !/logo|favicon|emoji/i.test(u));
-        });
-        if (bgCand) avatarUrl = cleanBgUrl(bgCand);
+      for (const el of Array.from(document.querySelectorAll('div, span, a, button'))) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 18 || r.width > 96 || Math.abs(r.width - r.height) > 12) continue;
+        const st = getComputedStyle(el);
+        const isRound = parseFloat(st.borderRadius) >= 12 || (st.borderRadius || '').includes('%');
+        if (!isRound) continue;
+        const u = cleanBgUrl(el);
+        if (u) pushUrl(u, 20, el.className || '');
       }
-      return { displayName: displayName.slice(0, 36), avatarUrl };
-    })()`, true).catch(() => ({ displayName: '', avatarUrl: '' }));
+      candidates.sort((a, b) => b.p - a.p);
+      return { displayName: displayName.slice(0, 36), avatarUrls: candidates.slice(0, 8).map((c) => c.url) };
+    })()`, true).catch(() => ({ displayName: '', avatarUrls: [] }));
 
     const mergedName = String((raw && raw.displayName) || (hintProfile && hintProfile.displayName) || '').trim();
-    const u = String((raw && raw.avatarUrl) || (hintProfile && hintProfile.avatarUrl) || '').trim();
+    const urlPool = [];
+    const addCand = (u) => {
+      const s = String(u || '').trim();
+      if (s && !urlPool.includes(s)) urlPool.push(s);
+    };
+    for (const u of (raw && Array.isArray(raw.avatarUrls) ? raw.avatarUrls : [])) addCand(u);
+    if (hintProfile && Array.isArray(hintProfile.avatarUrls)) {
+      for (const u of hintProfile.avatarUrls) addCand(u);
+    }
+    if (hintProfile && hintProfile.avatarUrl) addCand(hintProfile.avatarUrl);
+
     let avatar = '';
-    if (/^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i.test(u)) {
-      const b64 = u.slice(u.indexOf(',') + 1);
-      const mime = u.slice(5, u.indexOf(';'));
-      avatar = compressAvatarBuffer(Buffer.from(b64, 'base64'), mime) || (u.length <= 60000 ? u : '');
-    } else if (/^https?:\/\//i.test(u)) {
-      const tryFetch = async (fn) => {
-        const r = await fn(u);
-        if (!r || !r.ok) return '';
-        const ct = String((r.headers && r.headers.get ? r.headers.get('content-type') : '') || '').toLowerCase();
-        if (!/^image\/(?:png|jpe?g|webp|gif|avif)/i.test(ct)) return '';
-        const buf = Buffer.from(await r.arrayBuffer());
-        return compressAvatarBuffer(buf, ct);
-      };
-      avatar = await tryFetch((url) => win.webContents.session.fetch(url)).catch(() => '');
-      if (!avatar) avatar = await tryFetch((url) => appFetch(url)).catch(() => '');
+    for (const u of urlPool) {
+      if (/^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i.test(u)) {
+        const b64 = u.slice(u.indexOf(',') + 1);
+        const mime = u.slice(5, u.indexOf(';'));
+        avatar = compressAvatarBuffer(Buffer.from(b64, 'base64'), mime);
+      } else if (/^https?:\/\//i.test(u)) {
+        const tryFetch = async (fn) => {
+          const r = await fn(u);
+          if (!r || !r.ok) return '';
+          const ct = String((r.headers && r.headers.get ? r.headers.get('content-type') : '') || '').toLowerCase();
+          if (!/^image\/(?:png|jpe?g|webp|gif|avif)/i.test(ct)) return '';
+          const buf = Buffer.from(await r.arrayBuffer());
+          return compressAvatarBuffer(buf, ct);
+        };
+        avatar = await tryFetch((url) => win.webContents.session.fetch(url)).catch(() => '');
+        if (!avatar) avatar = await tryFetch((url) => appFetch(url)).catch(() => '');
+      }
+      if (avatar) break;
     }
     return { displayName: mergedName, avatar };
   } catch {
@@ -314,10 +393,73 @@ async function openAccountWindow(acc, { show = true } = {}) {
     width: 1120, height: 800, show,
     title: `${plat.name} - ${acc.email}`,
     icon: resolveAppIconPath(),
-    webPreferences: { session: ses, contextIsolation: true, sandbox: true },
+    webPreferences: { session: ses, contextIsolation: true, sandbox: true, backgroundThrottling: false },
   });
   win.setMenuBarVisibility(false);
   accountWins.set(acc.id, win);
+
+  let loginCompleting = false;
+  let autoDetectStreak = 0;
+  let lastAutoProbeAt = 0;
+  let pendingQuotaAfterHide = false;
+
+  const completeAccountLogin = async ({ hideWindow = false, refreshQuotaNow = false, source = 'manual' } = {}) => {
+    if (loginCompleting) {
+      if (hideWindow && win && !win.isDestroyed()) win.hide();
+      return;
+    }
+    loginCompleting = true;
+    try {
+      const cur = engine.state.accounts.find((a) => a.id === acc.id);
+      if (!cur) return;
+      const wasLoggedIn = !!cur.loggedIn;
+      const prof = (!win.isDestroyed()) ? await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
+      const patch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
+      if (prof.displayName && !cur.displayName) patch.displayName = prof.displayName;
+      if (prof.avatar) patch.avatar = prof.avatar;
+      engine.updateAccount(acc.id, patch);
+      // 若为 Google 系账号（Flow / Vids），自动同步同邮箱另一平台池的在线状态与头像昵称（共享 Google 会话）
+      if (['flow', 'vids'].includes(acc.platform) && acc.email) {
+        const sib = engine.state.accounts.find((x) => x.id !== acc.id && ['flow', 'vids'].includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
+        if (sib) {
+          const sibPatch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
+          if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
+          if (prof.avatar) sibPatch.avatar = prof.avatar;
+          engine.updateAccount(sib.id, sibPatch);
+        }
+      }
+      if (!wasLoggedIn) {
+        const how = source === 'auto' ? '已自动识别登录成功' : source === 'close' ? '关窗时自动识别已登录' : '账号登录成功';
+        activityLog && activityLog.add('ok', 'account', `${how}：[${plat.name}] ${prof.displayName ? `${prof.displayName} (${acc.email})` : acc.email} 已上线，可以接单干活`);
+      }
+      if (hideWindow && win && !win.isDestroyed()) {
+        win.hide();
+      } else if (win && !win.isDestroyed() && win.isVisible()) {
+        // 原地把左下角浮窗切为绿色「已自动识别上线」，让用户安心随时关窗
+        const fullNow = engine.state.accounts.find((a) => a.id === acc.id);
+        const pwdNow = fullNow ? dec(fullNow.password) : '';
+        const totpNow = fullNow && fullNow.totp ? generateTotp(dec(fullNow.totp)) : null;
+        win.webContents.executeJavaScript(overlayScript({
+          platformName: plat.name,
+          email: (fullNow && fullNow.email) || acc.email || '',
+          hasTotp: !!totpNow,
+          hasPassword: !!pwdNow,
+          loggedIn: true,
+        })).catch(() => {});
+      }
+      if (plat && plat.adapterReady) {
+        if (refreshQuotaNow) {
+          pendingQuotaAfterHide = false;
+          refreshAccountQuota(acc.id).catch(() => {});
+        } else {
+          // 自动识别时暂不抢占用户正在看的窗口，等用户关窗/点收起后再后台刷新额度
+          pendingQuotaAfterHide = true;
+        }
+      }
+    } finally {
+      loginCompleting = false;
+    }
+  };
 
   const runInject = (force = false) => {
     if (!win || win.isDestroyed()) return;
@@ -325,12 +467,15 @@ async function openAccountWindow(acc, { show = true } = {}) {
     if (!full) return;
     const pwd = dec(full.password);
     const totp = full.totp ? generateTotp(dec(full.totp)) : null;
-    if (show) {
+    const visible = win.isVisible();
+    // 只要窗口当前可见，就持续守护左下角浮窗（SPA 跳转/React 水合重建 DOM 后自动补挂，绝不消失！）
+    if (visible) {
       win.webContents.executeJavaScript(overlayScript({
         platformName: plat.name,
         email: full.email || '',
         hasTotp: !!totp,
         hasPassword: !!pwd,
+        loggedIn: !!full.loggedIn,
       })).catch(() => {});
     }
     // 仅在账号确实保存了密码或 2FA 密钥时才自动填表；默认免存密码模式下，仅在输入框空白时友好帮填一次邮箱，绝不干扰用户手动输入
@@ -342,6 +487,21 @@ async function openAccountWindow(acc, { show = true } = {}) {
         remainSec: totp ? totp.remainSec : 0,
         force,
       })).catch(() => {});
+    }
+    // 未登录状态下自动轮询检测是否已完成登录（连续 2 次确认即自动上线 + 抓头像，免手动点绿按钮！）
+    if (!full.loggedIn && visible && !loginCompleting && Date.now() - lastAutoProbeAt >= 1800) {
+      lastAutoProbeAt = Date.now();
+      win.webContents.executeJavaScript(detectLoggedInScript(acc.platform)).then((det) => {
+        if (det && det.loggedIn) {
+          autoDetectStreak++;
+          if (autoDetectStreak >= 2) {
+            autoDetectStreak = 0;
+            completeAccountLogin({ hideWindow: false, refreshQuotaNow: false, source: 'auto' }).catch(() => {});
+          }
+        } else {
+          autoDetectStreak = 0;
+        }
+      }).catch(() => {});
     }
   };
 
@@ -359,37 +519,27 @@ async function openAccountWindow(acc, { show = true } = {}) {
       }).catch(() => {});
     }
     else if (msg === '__HIVE_CMD__:done') {
-      (async () => {
-        const prof = await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' }));
-        const cur = engine.state.accounts.find((a) => a.id === acc.id);
-        const patch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
-        if (prof.displayName && !(cur && cur.displayName)) patch.displayName = prof.displayName;
-        if (prof.avatar) patch.avatar = prof.avatar;
-        engine.updateAccount(acc.id, patch);
-        // 若为 Google 系账号（Flow / Vids），自动同步同邮箱另一平台池的在线状态与头像昵称（共享 Google 会话）
-        if (['flow', 'vids'].includes(acc.platform) && acc.email) {
-          const sib = engine.state.accounts.find((x) => x.id !== acc.id && ['flow', 'vids'].includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
-          if (sib) {
-            const sibPatch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
-            if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
-            if (prof.avatar) sibPatch.avatar = prof.avatar;
-            engine.updateAccount(sib.id, sibPatch);
-          }
-        }
-        activityLog && activityLog.add('ok', 'account', `账号登录成功：[${plat.name}] ${prof.displayName ? `${prof.displayName} (${acc.email})` : acc.email} 已上线，可以接单干活`);
-        if (!win.isDestroyed()) win.hide();
-        // 登录完成后，仅对已就绪的适配器（如 Muse / Flow / Vids）自动在后台读取真实额度
-        if (plat && plat.adapterReady) refreshAccountQuota(acc.id).catch(() => {});
-      })();
+      completeAccountLogin({ hideWindow: true, refreshQuotaNow: true, source: 'manual' }).catch(() => {});
     }
   });
 
   const iv = setInterval(() => runInject(false), 1000);
-  // 防误杀保护：点队员窗口右上角 × 时自动隐藏回后台继续干活，绝不中断正在生成的视频（退出 ClipHive 主窗口时会自动销毁）
+  // 防误杀保护：点队员窗口右上角 × 时自动隐藏回后台，并顺手兜底检测一次是否刚登录完成！
   win.on('close', (e) => {
     if (mainWin && !mainWin.isDestroyed()) {
       e.preventDefault();
+      const cur = engine.state.accounts.find((a) => a.id === acc.id);
       win.hide();
+      if (cur && !cur.loggedIn && !loginCompleting && !win.isDestroyed()) {
+        win.webContents.executeJavaScript(detectLoggedInScript(acc.platform)).then((det) => {
+          if (det && det.loggedIn) {
+            completeAccountLogin({ hideWindow: false, refreshQuotaNow: true, source: 'close' }).catch(() => {});
+          }
+        }).catch(() => {});
+      } else if (pendingQuotaAfterHide && plat && plat.adapterReady) {
+        pendingQuotaAfterHide = false;
+        refreshAccountQuota(acc.id).catch(() => {});
+      }
     }
   });
   win.on('closed', () => { clearInterval(iv); accountWins.delete(acc.id); });
@@ -437,7 +587,12 @@ async function refreshAccountQuota(id) {
     const q = await ad.readQuota(win);
     const hintProfile = q && q._profile ? q._profile : null;
     if (q && q._profile) delete q._profile;
-    const prof = (!acc.avatar || !acc.displayName || hintProfile) ? await extractWindowProfile(win, acc.platform, hintProfile).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
+    const needRefreshAvatar = shouldRefreshStoredAvatar(acc.avatar);
+    const prof = (needRefreshAvatar || !acc.displayName || hintProfile) ? await extractWindowProfile(win, acc.platform, hintProfile).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
+    // 若旧头像是误抓的 Google 空心装饰环且本次未能抓到新图，清空旧环让界面回退干净彩色首字母而不是白圈
+    if (needRefreshAvatar && acc.avatar && !prof.avatar && /^data:image\/png;base64,/i.test(acc.avatar)) {
+      engine.updateAccount(id, { avatar: '' });
+    }
     const inQuotaLock = acc.quotaExhaustedUntil && acc.quotaExhaustedUntil > Date.now();
     // 若该号刚在实际生成时触发了平台周/日视频上限，测额度面板时绝不盲目覆盖复活，防止反复空跑！
     const patch = {
@@ -471,6 +626,55 @@ function setupIpc() {
   const h = (name, fn) => ipcMain.handle(name, async (_e, ...a) => fn(...a));
   h('state', () => engine.snapshot());
   h('platforms', () => PLATFORMS);
+  h('motion:list', () => motionPresets.listPresets(engine.state.settings.customMotionPresets || []));
+  h('motion:saveCustom', (rawText = '') => {
+    const parsed = motionPresets.parseCustomPresets(rawText);
+    engine.setSettings({ customMotionPresets: parsed });
+    return motionPresets.listPresets(parsed);
+  });
+  h('template:export', async () => {
+    const bundle = teamBundle.exportTeamTemplate(engine.state.settings);
+    const r = await dialog.showSaveDialog(mainWin, {
+      title: '导出脱敏团队配置模板包（不含任何个人密钥与账号）',
+      defaultPath: `ClipHive-团队模板-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'ClipHive 团队模板', extensions: ['json'] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    fs.writeFileSync(r.filePath, JSON.stringify(bundle, null, 2), 'utf8');
+    activityLog && activityLog.add('ok', 'system', '已导出脱敏团队配置模板包（已自动剔除个人 API Key、账号与云盘密钥）', r.filePath);
+    return { ok: true, filePath: r.filePath };
+  });
+  h('template:import', async () => {
+    const r = await dialog.showOpenDialog(mainWin, {
+      title: '导入团队配置模板包（仅同步 SOP、运镜、表格与生产偏好，绝不覆盖你的账号和 Key）',
+      properties: ['openFile'],
+      filters: [{ name: 'ClipHive 团队模板', extensions: ['json'] }],
+    });
+    if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true };
+    const raw = fs.readFileSync(r.filePaths[0], 'utf8');
+    const patch = teamBundle.parseTeamTemplate(raw);
+    engine.setSettings(patch);
+    activityLog && activityLog.add('ok', 'system', `已导入团队配置模板包（共应用 ${Object.keys(patch).length} 项团队标准，个人账号与 Key 保持不变）`, r.filePaths[0]);
+    return { ok: true, count: Object.keys(patch).length };
+  });
+  h('diagnostics:build', () => {
+    return teamBundle.buildSanitizedDiagnostics({
+      version: pkg.version || '1.2.0',
+      mode: engine.state.settings.mode,
+      selectorSync: selectorMgr.getSyncStatus(),
+      ffmpegStatus: ffmpegMgr.findFfmpeg(engine.dataDir),
+      pools: engine.quotas(),
+      accounts: engine.snapshot().accounts,
+      projects: engine.state.projects,
+      recentLogs: activityLog ? activityLog.list(120) : [],
+    });
+  });
+  h('selectors:sync', async () => {
+    const repo = updater.normalizeRepo(engine.state.settings.updateRepo || pkg.updateRepo || updater.DEFAULT_REPO);
+    const res = await selectorMgr.syncRemoteSelectors({ repo, dataDir: engine.dataDir, fetchFn: appFetch });
+    if (res.ok) activityLog && activityLog.add('ok', 'system', `已热更新云端平台抗改版规则（版本：${res.updatedAt || '最新'}）`);
+    return { ...res, status: selectorMgr.getSyncStatus() };
+  });
   h('engine:setPaused', (paused) => engine.setPaused(!!paused, 'manual'));
   h('account:add', (a) => engine.addAccount({ ...a, password: a.password ? enc(a.password) : '', totp: a.totp ? enc(a.totp) : '' }));
   h('account:addBulk', (payload) => engine.addAccountsBulk(payload));
@@ -742,19 +946,21 @@ function setupIpc() {
         try { srv.close(); } catch { /* ignore */ }
         fn(val);
       };
+      const escHtml = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      const htmlHeaders = { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" };
       const srv = http.createServer(async (req, res) => {
         try {
           const u = new URL(req.url, 'http://127.0.0.1');
           if (u.pathname !== '/callback') { res.writeHead(404); res.end('Not found'); return; }
           const err = u.searchParams.get('error');
           if (err) {
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end(`<h2>❌ 授权已取消：${err}</h2><p>请关闭此页面回到 ClipHive。</p>`);
+            res.writeHead(200, htmlHeaders);
+            res.end(`<h2>❌ 授权已取消：${escHtml(err)}</h2><p>请关闭此页面回到 ClipHive。</p>`);
             return done(reject, new Error('Google 授权被拒绝或取消：' + err));
           }
           const code = u.searchParams.get('code');
           if (!code || u.searchParams.get('state') !== state) {
-            res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.writeHead(400, htmlHeaders);
             res.end('<h2>⚠️ 授权参数无效</h2>');
             return done(reject, new Error('授权回调缺少 code 或 state 不匹配'));
           }
@@ -780,13 +986,13 @@ function setupIpc() {
               refreshTokenEnc: tok.refresh_token ? enc(tok.refresh_token) : cur.refreshTokenEnc,
             },
           });
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end('<div style="font-family:sans-serif;padding:40px;text-align:center"><h2>✅ Google 云盘授权成功！</h2><p>已绑定账号：' + (email || '个人 Google 账号') + '</p><p>你可以关闭此页面，回到 ClipHive 影巢使用云盘直传。</p></div>');
+          res.writeHead(200, htmlHeaders);
+          res.end('<div style="font-family:sans-serif;padding:40px;text-align:center"><h2>✅ Google 云盘授权成功！</h2><p>已绑定账号：' + escHtml(email || '个人 Google 账号') + '</p><p>你可以关闭此页面，回到 ClipHive 影巢使用云盘直传。</p></div>');
           if (mainWin && !mainWin.isDestroyed()) { mainWin.show(); mainWin.focus(); }
           done(resolve, { ok: true, email: email || '已授权 Gmail 账号' });
         } catch (e) {
-          res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end(`<h2>❌ 授权失败</h2><pre>${String(e.message || e)}</pre>`);
+          res.writeHead(500, htmlHeaders);
+          res.end(`<h2>❌ 授权失败</h2><pre>${escHtml(e && e.message ? e.message : e)}</pre>`);
           done(reject, e);
         }
       });
@@ -1080,6 +1286,7 @@ function setupIpc() {
         };
       } catch { /* ignore sheet fetch error in briefing */ }
     }
+    const activeMotion = motionPresets.getPreset(engine.state.settings.motionPreset, engine.state.settings.customMotionPresets);
     return commander.buildBriefing({
       pools: engine.quotas(),
       accounts: engine.snapshot().accounts,
@@ -1089,6 +1296,7 @@ function setupIpc() {
       paused: !!engine.paused,
       lockedPlatform: engine.state.settings.lockedPlatform || '',
       teamSop: engine.state.settings.teamSop || '',
+      motionPresetLine: motionPresets.briefingLine(activeMotion),
     });
   };
 
@@ -1201,6 +1409,27 @@ function setupIpc() {
       if (tempDownloaded) { try { fs.unlinkSync(tempDownloaded); } catch { /* ignore */ } }
       if (tempCompressed) { try { fs.unlinkSync(tempCompressed); } catch { /* ignore */ } }
     }
+  });
+  h('commander:fissionPrompts', async (payload = {}) => {
+    const c = engine.state.settings.llm;
+    if (!c || !c.key) throw new Error('请先到「设置」粘贴免费 Google Gemini API Key，即可使用爆款批量裂变！');
+    const res = await llm.fissionReversePrompts({
+      key: dec(c.key),
+      base: c.base,
+      model: c.model,
+      title: payload.title || '',
+      styleSummary: payload.styleSummary || '',
+      soundDesign: payload.soundDesign || '',
+      cnPrompt: payload.cnPrompt || '',
+      enPrompt: payload.enPrompt || '',
+      qcCriteria: payload.qcCriteria || '',
+      directions: payload.directions || '',
+      count: payload.count || 3,
+      mediaKind: payload.mediaKind || 'video',
+      fetchFn: appFetch,
+    });
+    activityLog && activityLog.add('ok', 'commander', `爆款批量裂变完成：已基于「${payload.title || '参考模板'}」生成 ${res.variants.length} 套高细节二创变体`);
+    return { ok: true, ...res };
   });
   h('commander:parse', (text) => commander.extractCommanderCommands(text));
   const executeCommanderActions = async (actions = []) => {
@@ -1776,11 +2005,80 @@ if (!gotLock) {
       if (ses && engine && engine.state.settings.allowSystemNetwork !== false) {
         ses.setProxy({ mode: 'system' }).catch(() => {});
       }
+      // 在线队长网页支持 Chrome 同款快捷键：F5 / Ctrl+R 刷新，Ctrl+Shift+R 强制清缓存刷新
+      contents.on('before-input-event', (event, input) => {
+        if (input.type !== 'keyDown') return;
+        const key = String(input.key || '').toLowerCase();
+        const mod = process.platform === 'darwin' ? input.meta : input.control;
+        if (key === 'f5' || (mod && key === 'r')) {
+          event.preventDefault();
+          if (input.shift) contents.reloadIgnoringCache();
+          else contents.reload();
+        }
+      });
     }
+    // 全局原生右键菜单（在线队长 ChatGPT/Gemini/Muse/Claude、队员窗口、软件输入框均支持右键复制粘贴、刷新、强刷清缓存、前进后退）
+    contents.on('context-menu', (_ev, params) => {
+      try {
+        const isMainUi = Boolean(mainWin && !mainWin.isDestroyed() && contents.id === mainWin.webContents.id);
+        const tpl = [];
+        if (params.isEditable) {
+          tpl.push(
+            { label: '撤销', role: 'undo', enabled: params.editFlags.canUndo },
+            { label: '重做', role: 'redo', enabled: params.editFlags.canRedo },
+            { type: 'separator' },
+            { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
+            { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
+            { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
+            { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll },
+          );
+        } else if (params.selectionText && String(params.selectionText).trim()) {
+          tpl.push({ label: '复制选中文字', role: 'copy' });
+        }
+        if (params.linkURL && /^https?:\/\//i.test(params.linkURL)) {
+          if (tpl.length) tpl.push({ type: 'separator' });
+          tpl.push(
+            { label: '复制链接地址', click: () => clipboard.writeText(params.linkURL) },
+            { label: '在外部浏览器打开', click: () => shell.openExternal(params.linkURL).catch(() => {}) },
+          );
+        }
+        if (params.mediaType === 'image' && params.srcURL) {
+          if (tpl.length) tpl.push({ type: 'separator' });
+          tpl.push(
+            { label: '复制图片', click: () => contents.copyImageAt(params.x, params.y) },
+            { label: '复制图片链接', click: () => clipboard.writeText(params.srcURL) },
+          );
+        }
+        if (!isMainUi) {
+          if (tpl.length) tpl.push({ type: 'separator' });
+          const nav = contents.navigationHistory;
+          const canBack = nav ? nav.canGoBack() : (typeof contents.canGoBack === 'function' ? contents.canGoBack() : false);
+          const canFwd = nav ? nav.canGoForward() : (typeof contents.canGoForward === 'function' ? contents.canGoForward() : false);
+          tpl.push(
+            { label: '🔄 刷新页面', click: () => contents.reload() },
+            { label: '⚡ 强制刷新（清缓存 / 卡死急救）', click: () => contents.reloadIgnoringCache() },
+            { type: 'separator' },
+            { label: '← 后退', enabled: canBack, click: () => (nav ? nav.goBack() : contents.goBack()) },
+            { label: '→ 前进', enabled: canFwd, click: () => (nav ? nav.goForward() : contents.goForward()) },
+            {
+              label: '📋 复制当前网址',
+              click: () => {
+                const u = contents.getURL();
+                if (u) clipboard.writeText(u);
+              },
+            },
+          );
+        }
+        if (tpl.length) {
+          Menu.buildFromTemplate(tpl).popup({ window: BrowserWindow.fromWebContents(contents) || mainWin || undefined });
+        }
+      } catch { /* ignore */ }
+    });
   });
   app.whenReady().then(() => {
     const dataDir = path.join(app.getPath('userData'), 'data');
     ffmpegMgr.setRuntimeDataDir(dataDir);
+    selectorMgr.setRuntimeDataDir(dataDir);
     activityLog = new ActivityLog({
       dir: dataDir,
       onEntry: (e) => mainWin && !mainWin.isDestroyed() && mainWin.webContents.send('log:entry', e),
@@ -1887,8 +2185,40 @@ if (!gotLock) {
         return up;
       },
     });
+    // 注入 AI 视觉找按钮终极兜底引擎（仅当常规 DOM 选择器失效时按需触发，平时 0 消耗）
+    visionLocator.setVisionLocatorFn(async ({ imageBase64, mimeType, targetDescription }) => {
+      const c = engine.state.settings.llm;
+      if (!c || !c.key) return { found: false, reason: '未配置 Gemini 视觉 Key' };
+      const res = await llm.locateUiElementByVision({
+        key: dec(c.key),
+        base: c.base,
+        model: c.model,
+        imageBase64,
+        mimeType,
+        targetDescription,
+        fetchFn: appFetch,
+      });
+      if (res && res.found) {
+        activityLog && activityLog.add('info', 'system', `🧠 AI 视觉兜底已识别到按钮位置（${res.reason || targetDescription.slice(0, 28)}）`);
+      }
+      return res;
+    });
+
     realDriver = makeRealDriver(adapters, openAccountWindow, {
       ensureFfmpegFn: () => ffmpegMgr.ensureFfmpeg(dataDir, appFetch),
+      alignSubtitlesFn: async ({ audioFile, text, duration }) => {
+        const c = engine.state.settings.llm;
+        if (!c || !c.key) return null;
+        return llm.alignSubtitlesWithAudio({
+          key: dec(c.key),
+          base: c.base,
+          model: c.model,
+          audioFile,
+          text,
+          duration,
+          fetchFn: appFetch,
+        });
+      },
     });
     if (engine.state.settings.mode === 'real') engine.driver = realDriver;
     engine.start();
@@ -1896,6 +2226,11 @@ if (!gotLock) {
     setupIpc();
     createMainWindow();
     activityLog.add('ok', 'system', `ClipHive 影巢 v${pkg.version || '1.0.0'} 已启动（当前为${engine.state.settings.mode === 'real' ? '真实网页模式' : '演示模式'}，已载入 ${engine.state.accounts.length} 个队员账号、${engine.state.projects.length} 个项目${engine.paused ? '；检测到上次未完成任务，已默认暂停派单，点顶部「▶ 继续开工」即可恢复' : ''}）`);
+    // 启动 3 秒后静默热更新云端抗改版规则 selectors.json（仅 ~2KB，免重装软件即可响应平台改版）
+    setTimeout(() => {
+      const repo = updater.normalizeRepo(engine.state.settings.updateRepo || pkg.updateRepo || updater.DEFAULT_REPO);
+      selectorMgr.syncRemoteSelectors({ repo, dataDir, fetchFn: appFetch }).catch(() => {});
+    }, 3200);
     // 新电脑免配置保障：若系统与私有目录均未检测到 FFmpeg，启动 3 秒后静默后台下载官方校验版单文件 FFmpeg，保证拼片/尾帧/反推开箱即用
     setTimeout(() => {
       if (!ffmpegMgr.findFfmpeg(dataDir).path) {

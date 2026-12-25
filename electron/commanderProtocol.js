@@ -76,7 +76,7 @@ function formatPoolStatusBar(pools = [], accounts = [], lockedPlatform = '', now
 }
 
 /** 构建发给网页队长 / 内置原生队长的「全盘实时战况汇报 + 团队 SOP + 指令协议说明」 */
-function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview = null, cloudFolder = '', paused = false, lockedPlatform = '', teamSop = '', now = Date.now() }) {
+function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview = null, cloudFolder = '', paused = false, lockedPlatform = '', teamSop = '', motionPresetLine = '', now = Date.now() }) {
   const timeStr = new Date(now).toLocaleTimeString('zh-CN', { hour12: false });
   const queuedShots = projects.reduce((n, p) => n + p.shots.filter((s) => s.status === 'queued').length, 0);
   const runningShots = projects.reduce((n, p) => n + p.shots.filter((s) => s.status === 'running').length, 0);
@@ -127,6 +127,7 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
     ``,
     `五、成片云端同步目录：${cloudFolder || '未指定（可在设置/总指挥页绑定 Google Drive 同步文件夹，成片自动入云）'}`,
     ...(String(teamSop || '').trim() ? [``, `六、【团队制片规范 / SOP 底线（每次派单必须严格遵守）】`, String(teamSop).trim()] : []),
+    ...(String(motionPresetLine || '').trim() ? [``, `【🎥 当前选定运镜预设（强约束）】`, String(motionPresetLine).trim()] : []),
     ``,
     `---`,
     `【重要铁律】`,

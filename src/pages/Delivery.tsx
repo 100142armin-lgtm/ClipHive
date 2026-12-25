@@ -305,7 +305,17 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
               {p.cloudError && <span className="bad-t" style={{ fontSize: '.82rem' }}>{p.cloudError}</span>}
             </div>
             {p.cloudLink ? <span className="tag t-approved">已上云</span> : <span className="tag t-queued">未上云</span>}
-            <button className="btn ghost sm" onClick={() => window.hive.reveal(p.finalFile as string)}>📂 本地文件</button>
+            <button className="btn ghost sm" onClick={() => window.hive.reveal(p.finalFile as string)}>📂 本地原片</button>
+            {p.burnedVideoFile && (
+              <button className="btn ghost sm" title="打开硬烧录字幕版 MP4" onClick={() => window.hive.reveal(p.burnedVideoFile as string)}>
+                🎬 字幕版
+              </button>
+            )}
+            {p.subtitleFile && (
+              <button className="btn ghost sm" title="打开同步外挂 .srt 字幕文件" onClick={() => window.hive.reveal(p.subtitleFile as string)}>
+                📝 .srt
+              </button>
+            )}
             {p.cloudLink && (
               <button className="btn ghost sm" onClick={() => window.hive.openUrl(p.cloudLink as string)}>
                 🌐 打开链接

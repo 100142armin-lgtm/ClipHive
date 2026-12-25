@@ -4,9 +4,10 @@ export type Account = { id: string; platform: string; email: string; displayName
 export type Version = { v: number; stage: 'image' | 'video'; file: string; account: string; platform: string; prompt: string; qcGridFile?: string; qcVideoFile?: string };
 export type AiQcResult = { status: 'checking' | 'pass' | 'fail' | 'error' | 'skipped'; score?: number; consistent?: boolean; animated?: boolean; physicsOk?: boolean; matchesRequirement?: boolean; mode?: 'video' | 'grid'; reason?: string; at?: number };
 export type Shot = { id: string; index: number; voiceover: string; imagePrompt: string; videoPrompt: string; duration: string; qcCriteria?: string; sourceImage?: string; anchorImage?: string; qcGridFile?: string; qcVideoFile?: string; visualRetries?: number; aiQc?: AiQcResult | null; useTailFrame?: boolean; tailFrameFile?: string; stage: 'image' | 'video'; status: 'queued' | 'running' | 'review' | 'approved' | 'failed'; retries: number; versions: Version[]; feedback: { comment: string; stage: string }[]; lastError?: string; currentAccount?: string | null };
-export type Project = { id: string; title: string; platform?: string; cnText?: string; origScript?: string; sourceImages?: string[]; characterProfile?: string; qcCriteria?: string; lockPlatform?: boolean; strictPlatform?: boolean; lockedPlatform?: string | null; platforms: string[]; withImage: boolean; shots: Shot[]; finalFile?: string | null; cloudFile?: string | null; cloudLink?: string | null; cloudError?: string | null; assetsCleaned?: boolean; composeError?: string };
+export type MotionPreset = { id: string; group: string; name: string; cn: string; en: string; qc: string };
+export type Project = { id: string; title: string; platform?: string; cnText?: string; origScript?: string; sourceImages?: string[]; characterProfile?: string; qcCriteria?: string; lockPlatform?: boolean; strictPlatform?: boolean; lockedPlatform?: string | null; platforms: string[]; withImage: boolean; shots: Shot[]; finalFile?: string | null; subtitleFile?: string | null; burnedVideoFile?: string | null; cloudFile?: string | null; cloudLink?: string | null; cloudError?: string | null; assetsCleaned?: boolean; composeError?: string };
 export type GdriveSettings = { mode?: 'oauth' | 'service_account'; clientType?: string; clientId?: string; email?: string; projectId?: string; folderId?: string; hasKey?: boolean; authorized?: boolean };
-export type Settings = { theme: 'dark' | 'light'; fontScale: 'normal' | 'large' | 'xl'; mode: 'demo' | 'real'; allowSystemNetwork?: boolean; showWorkerWindow?: boolean; autoApprove?: boolean; autoUploadCloud?: boolean; aiVisualQc?: boolean; lockedPlatform?: string; aspectRatio?: '9:16' | '16:9'; cloudFolder?: string; gdrive?: GdriveSettings | null; autoCleanAssets?: boolean; autoExecCommander?: boolean; autoReportCommander?: boolean; autoEscalateAlerts?: boolean; bossId?: string; teamSop?: string; updateRepo?: string; llm: { provider: string; base: string; model: string; hasKey?: boolean; keyCount?: number } | null; apiToken: string; pairCode?: string; userName?: string; langCode?: string; sheetUrl?: string };
+export type Settings = { theme: 'dark' | 'light'; fontScale: 'normal' | 'large' | 'xl'; mode: 'demo' | 'real'; allowSystemNetwork?: boolean; showWorkerWindow?: boolean; autoApprove?: boolean; autoUploadCloud?: boolean; aiVisualQc?: boolean; maxVisualRetries?: number; lockedPlatform?: string; aspectRatio?: '9:16' | '16:9'; cloudFolder?: string; gdrive?: GdriveSettings | null; autoCleanAssets?: boolean; autoExecCommander?: boolean; autoReportCommander?: boolean; autoEscalateAlerts?: boolean; bossId?: string; teamSop?: string; motionPreset?: string; customMotionPresets?: MotionPreset[]; trimBreath?: boolean; subtitleMode?: 'off' | 'srt' | 'dual'; updateRepo?: string; llm: { provider: string; base: string; model: string; hasKey?: boolean; keyCount?: number } | null; apiToken: string; pairCode?: string; userName?: string; langCode?: string; sheetUrl?: string };
 export type UpdateInfo = { ok: boolean; repo: string; currentVersion: string; latestVersion: string; hasUpdate: boolean; noReleaseYet?: boolean; releaseName?: string; releaseNotes?: string; publishedAt?: string; releaseUrl?: string; downloadUrl?: string; assetName?: string; assetSize?: number; message: string };
 export type UpdateProgress = { stage: 'downloading' | 'ready'; percent: number; downloadedBytes: number; totalBytes: number; downloadedMB: number; totalMB: number; speedMBs: number; file?: string };
 export type LogEntry = { id: number; at: number; level: 'info' | 'ok' | 'warn' | 'error'; cat: 'commander' | 'dispatch' | 'worker' | 'qc' | 'compose' | 'cloud' | 'account' | 'system'; text: string; detail?: string };
@@ -15,7 +16,7 @@ export type AppState = { accounts: Account[]; projects: Project[]; settings: Set
 declare global {
   interface Window {
     hive: {
-      state(): Promise<AppState>; platforms(): Promise<Platform[]>; setPaused(paused: boolean): Promise<boolean>;
+      state(): Promise<AppState>; platforms(): Promise<Platform[]>; motionPresets(): Promise<MotionPreset[]>; saveCustomMotionPresets(rawText: string): Promise<MotionPreset[]>; setPaused(paused: boolean): Promise<boolean>;
       addAccount(a: { platform: string; email: string; displayName?: string; password?: string; totp?: string; proxy?: string; note?: string }): Promise<string>;
       addAccountsBulk(p: { platform: string; entries: { email: string; displayName?: string; proxy?: string; note?: string }[] }): Promise<{ addedIds: string[]; addedCount: number; skipped: string[] }>;
       updateAccount(id: string, p: Partial<Account> & { password?: string; totp?: string }): Promise<void>;
@@ -69,6 +70,18 @@ declare global {
           usedModel: string;
         };
       }>;
+      commanderFissionPrompts(opt: {
+        title?: string; styleSummary?: string; soundDesign?: string; cnPrompt?: string; enPrompt?: string; qcCriteria?: string;
+        directions?: string; count?: number; mediaKind?: 'video' | 'image';
+      }): Promise<{
+        ok: boolean;
+        usedModel: string;
+        variants: { id: string; title: string; angle: string; cnPrompt: string; enPrompt: string; qcCriteria: string }[];
+      }>;
+      exportTeamTemplate(): Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
+      importTeamTemplate(): Promise<{ ok: boolean; canceled?: boolean; count?: number }>;
+      buildDiagnostics(): Promise<string>;
+      syncSelectors(): Promise<{ ok: boolean; updatedAt?: string; error?: string; status?: { source: string; updatedAt: string; syncedAt: number } }>;
       pickCloudFolder(): Promise<string | null>;
       syncCloud(): Promise<{ ok: boolean; count: number; cloudFolder?: string; error?: string }>;
       gdrivePickJson(): Promise<{ ok: boolean; mode: 'oauth' | 'service_account'; email?: string; clientId?: string; projectId: string } | null>;

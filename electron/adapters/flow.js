@@ -1,6 +1,9 @@
 const fs = require('fs');
 const path = require('path');
 const { MuseWebPage } = require('./museWebPage');
+const { FlowMediaSniffer, downloadDirect } = require('../flowMediaSniffer');
+const selectorMgr = require('../selectorManager');
+const visionLocator = require('../visionLocator');
 
 // Google Flow (https://flow.google.com) 真实网页适配器
 // 基于实测 Angular + ProseMirror DOM 选择器：
@@ -283,99 +286,55 @@ async function checkSession(win) {
   return { loggedIn: st === 'ready' };
 }
 
-/** 读取 Google Flow 账户剩余点数（多选择器兼容首页/项目页右上角 Google 账户头像按钮，并支持文本语义兜底读取点数） */
+/** 读取 Google Flow 账户剩余点数（三保险：① 云端可热更精准「帳戶詳細資料」按钮 ② 多候选防点偏到 Google 通用切号窗 ③ AI 视觉找按钮兜底） */
 async function readQuota(win) {
   const page = new MuseWebPage(win.webContents);
+  const rules = selectorMgr.getPlatformRules('flow');
+  const creditsSel = rules.creditsCount || SEL.creditsCount;
+  const refreshSel = rules.refreshLabel || SEL.refreshLabel;
+  const tierSel = rules.tierBadge || SEL.tierBadge;
+  const acctSelectors = Array.isArray(rules.accountDetailSelectors) && rules.accountDetailSelectors.length
+    ? rules.accountDetailSelectors
+    : [
+      'button[aria-label*="帳戶詳細資料"]',
+      'button[aria-label*="账户详细信息"]',
+      'button[aria-label*="Account details" i]',
+      SEL.userBtn,
+      'flow-header-user-icon button',
+      'flow-header-user-icon [role="button"]',
+      'flow-header-user-icon',
+    ];
+
   if (!/flow\.google\.com|labs\.google/i.test(page.url())) {
     await page.load(FLOW_HOME, 45000);
   }
-  const waitEnd = Date.now() + 30000;
-  let pt = null;
-  let retriedHome = false;
-  while (Date.now() < waitEnd) {
-    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(page.url())) throw new Error('LOGIN_EXPIRED');
-    await dismissWalkthrough(page);
-    const probe = await page.eval(`(() => {
-      const pick = (el) => {
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        if (r.width >= 16 && r.height >= 16) {
-          return { ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-        }
-        return null;
-      };
-      // 1. 首选 Flow 原生头部用户图标组件及其内部任意可点击元素
-      const directList = [
-        document.querySelector(${JSON.stringify(SEL.userBtn)}),
-        document.querySelector('flow-header-user-icon button, flow-header-user-icon [role="button"], flow-header-user-icon img, flow-header-user-icon'),
-        document.querySelector('button[aria-label*="Google 帳戶"], button[aria-label*="Google 账号"], button[aria-label*="Google Account" i]'),
-        document.querySelector('a[aria-label*="Google 帳戶"], a[aria-label*="Google 账号"], a[aria-label*="Google Account" i]'),
-        document.querySelector('[role="button"][aria-label*="Google 帳戶"], [role="button"][aria-label*="Google 账号"], [role="button"][aria-label*="Google Account" i]'),
-      ];
-      for (const el of directList) {
-        const hit = pick(el);
-        if (hit) return hit;
-      }
-      // 2. 兜底：右上角区域内的 Google 头像图片（lh3.googleusercontent.com）或账户按钮
-      const topRightImgs = Array.from(document.querySelectorAll('img')).filter((img) => {
-        const r = img.getBoundingClientRect();
-        const src = String(img.currentSrc || img.src || '');
-        return r.width >= 20 && r.width <= 72 && r.top >= 0 && r.top < 140 && r.right > window.innerWidth - 260
-          && (/googleusercontent\.com|lh\d+\./i.test(src) || /google|account|帳戶|账号|頭像|头像/i.test((img.alt || '') + ' ' + ((img.closest('button,a,[role="button"]') && img.closest('button,a,[role="button"]').getAttribute('aria-label')) || '')));
-      });
-      if (topRightImgs.length) {
-        const target = topRightImgs[0].closest('button, a, [role="button"]') || topRightImgs[0];
-        const hit = pick(target);
-        if (hit) return hit;
-      }
-      // 3. 检测是否退回到登录页或未登录引导页
-      const loginForm = document.querySelector('input[type="email"], input[type="password"], input#identifierId');
-      const signInBtn = Array.from(document.querySelectorAll('a, button')).find((b) => {
-        const r = b.getBoundingClientRect();
-        return r.width > 20 && /^(?:sign in|登入|登录)$/i.test((b.innerText || '').trim());
-      });
-      return { ok: false, login: !!loginForm || !!signInBtn };
-    })()`).catch(() => ({ ok: false, login: false }));
-    if (probe.login) throw new Error('LOGIN_EXPIRED');
-    if (probe.ok) { pt = probe; break; }
-    // 若加载 12 秒仍未出现右上角图标，重新加载一次 Flow 首页防止卡在空路由/旧卡片状态
-    if (!retriedHome && waitEnd - Date.now() < 18000) {
-      retriedHome = true;
-      await page.load(FLOW_HOME, 25000).catch(() => {});
-    }
-    await sleep(700);
-  }
-  if (!pt) throw new Error('Google Flow 页面加载超时（未找到右上角账户图标）');
 
-  try {
-    await page.clickAt(pt.x, pt.y);
-
-    const end = Date.now() + 9000;
+  const readOpenPanelCredits = async (waitMs = 4500) => {
+    const end = Date.now() + waitMs;
     while (Date.now() < end) {
-      await sleep(350);
-      const raw = await page.eval(`(() => {
-        const c = document.querySelector(${JSON.stringify(SEL.creditsCount)});
+      await sleep(320);
+      const raw = await page.eval(`((cSel, rSel, tSel) => {
+        const c = document.querySelector(cSel);
         if (c && (c.innerText || '').trim()) {
-          const r = document.querySelector(${JSON.stringify(SEL.refreshLabel)});
-          const t = document.querySelector(${JSON.stringify(SEL.tierBadge)});
+          const r = document.querySelector(rSel);
+          const t = document.querySelector(tSel);
           return {
             countText: (c.innerText || '').trim(),
             resetText: r ? (r.innerText || '').trim() : '',
             tierText: t ? (t.innerText || '').trim() : '',
           };
         }
-        // 兜底：从任意打开的账户浮层面板文本中正则解析点数与重置时间
         const panels = Array.from(document.querySelectorAll('flow-account-panel, .cdk-overlay-pane, [role="dialog"], [role="menu"]')).filter((el) => {
           const r = el.getBoundingClientRect();
-          return r.width > 120 && r.height > 80;
+          return r.width > 120 && r.height > 70;
         });
         for (const p of panels) {
           const txt = (p.innerText || '').trim();
-          const cm = /(\d+(?:,\d{3})*)\s*(?:點|点|credits?|Google\s*Flow\s*(?:點數|点数|credits?))/i.exec(txt)
-            || /(?:剩餘|剩余|remaining|credits?)[：:\s]*(\d+(?:,\d{3})*)/i.exec(txt);
+          const cm = /(\\d+(?:,\\d{3})*)\\s*(?:點|点|credits?|Google\\s*Flow\\s*(?:點數|点数|credits?))/i.exec(txt)
+            || /(?:剩餘|剩余|remaining|credits?)[：:\\s]*(\\d+(?:,\\d{3})*)/i.exec(txt);
           if (cm) {
-            const rm = /(?:重設時間|重置时间|resets?\s*(?:at|on)?)[：:\s]*([^\n]+)/i.exec(txt);
-            const tm = /\b(ULTRA|PRO|PLUS|FREE)\b/i.exec(txt);
+            const rm = /(?:重設時間|重置时间|resets?\\s*(?:at|on)?)[：:\\s]*([^\\n]+)/i.exec(txt);
+            const tm = /\\b(ULTRA|PRO|PLUS|FREE)\\b/i.exec(txt);
             return {
               countText: cm[1],
               resetText: rm ? rm[1].trim() : '',
@@ -384,16 +343,99 @@ async function readQuota(win) {
           }
         }
         return null;
-      })()`).catch(() => null);
+      })(${JSON.stringify(creditsSel)}, ${JSON.stringify(refreshSel)}, ${JSON.stringify(tierSel)})`).catch(() => null);
       if (raw && raw.countText) {
         const parsed = parseFlowCreditsText(raw.countText, raw.resetText, raw.tierText);
         if (parsed.remainingCredits !== null) return parsed;
       }
     }
-    throw new Error('未能从账户面板读取到 Google Flow 点数');
-  } finally {
+    return null;
+  };
+
+  const closeOverlay = async () => {
     await page.pressEscape().catch(() => {});
     await page.eval(`(() => { const b = document.querySelector('.cdk-overlay-backdrop'); if (b) b.click(); })()`).catch(() => {});
+    await sleep(260);
+  };
+
+  const waitEnd = Date.now() + 28000;
+  let candidates = [];
+  let retriedHome = false;
+  while (Date.now() < waitEnd) {
+    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(page.url())) throw new Error('LOGIN_EXPIRED');
+    await dismissWalkthrough(page);
+    const probe = await page.eval(`((sels) => {
+      const pts = [];
+      const seen = new Set();
+      const pushEl = (el, tag) => {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        if (r.width < 16 || r.height < 16) return;
+        const x = Math.round(r.left + r.width / 2);
+        const y = Math.round(r.top + r.height / 2);
+        const key = Math.round(x / 12) + ':' + Math.round(y / 12);
+        if (seen.has(key)) return;
+        seen.add(key);
+        pts.push({ x, y, tag });
+      };
+      for (const sel of sels) {
+        try {
+          for (const el of document.querySelectorAll(sel)) pushEl(el, sel);
+        } catch {}
+      }
+      // 仅作为末尾兜底，绝不抢在「帳戶詳細資料」之前
+      for (const el of document.querySelectorAll('button[aria-label*="帳戶"], button[aria-label*="账户"], button[aria-label*="Account" i], a[aria-label*="Google 帳戶"], a[aria-label*="Google Account" i]')) {
+        const r = el.getBoundingClientRect();
+        if (r.top >= 0 && r.top < 140 && r.right > window.innerWidth - 360) pushEl(el, 'fallback-top-right');
+      }
+      const loginForm = document.querySelector('input[type="email"], input[type="password"], input#identifierId');
+      const signInBtn = Array.from(document.querySelectorAll('a, button')).find((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 20 && /^(?:sign in|登入|登录)$/i.test((b.innerText || '').trim());
+      });
+      return { pts, login: !!loginForm || (!!signInBtn && pts.length === 0) };
+    })(${JSON.stringify(acctSelectors)})`).catch(() => ({ pts: [], login: false }));
+    if (probe.login) throw new Error('LOGIN_EXPIRED');
+    if (probe.pts && probe.pts.length) { candidates = probe.pts; break; }
+    if (!retriedHome && waitEnd - Date.now() < 16000) {
+      retriedHome = true;
+      await page.load(FLOW_HOME, 25000).catch(() => {});
+    }
+    await sleep(700);
+  }
+
+  try {
+    // 1. 依次点击精准候选按钮（优先「帳戶詳細資料」/ flow-header-user-icon，点偏到 Google 通用弹窗时自动关掉换下一个）
+    for (const pt of candidates.slice(0, 4)) {
+      await closeOverlay();
+      await page.clickAt(pt.x, pt.y);
+      const got = await readOpenPanelCredits(4200);
+      if (got) return got;
+    }
+
+    // 2. 终极兜底：常规规则未命中时，请 Gemini 视觉定位右上角「帳戶詳細資料 / 点数面板」图标
+    await closeOverlay();
+    const vPt = await visionLocator.locateButtonInWindow(
+      win,
+      'The top-right Google Flow account details / credits icon button (often labeled Account details / 帳戶詳細資料, located in the top-right header bar to inspect Flow credits balance)'
+    );
+    if (vPt) {
+      await page.clickAt(vPt.x, vPt.y);
+      const got = await readOpenPanelCredits(5000);
+      if (got) return got;
+    }
+
+    const diag = await page.eval(`(() => {
+      const btns = Array.from(document.querySelectorAll('button, [role="button"], a')).filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 12 && r.height > 12 && r.top >= 0 && r.top < 150;
+      }).map((b) => (b.getAttribute('aria-label') || b.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).slice(0, 12);
+      const ov = Array.from(document.querySelectorAll('flow-account-panel, .cdk-overlay-pane, [role="dialog"]')).map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 2);
+      return '顶部按钮=[' + btns.join(' | ') + '] 浮层=[' + ov.join(' ; ') + ']';
+    })()`).catch(() => '');
+    throw new Error(`未能从账户面板读取到 Google Flow 点数${diag ? ' · ' + diag : ''}`);
+  } finally {
+    await closeOverlay();
   }
 }
 
@@ -743,10 +785,10 @@ async function downloadNewestTile(win, page, stage, destFile) {
         }
       }
 
-      // 4. 最终检查：若 4 秒内仍未触发任何下载，才抛出明确错误
+      // 4. 最终检查：Google Flow 点击下载后常需 5~10 秒云端封装才发出下载流，耐心等待 15 秒避免误杀
       const waitStart = Date.now();
-      while (!settled && !downloadStarted && Date.now() - waitStart < 4500) {
-        await sleep(350);
+      while (!settled && !downloadStarted && Date.now() - waitStart < 15000) {
+        await sleep(400);
       }
       if (!settled && !downloadStarted) {
         throw new Error('已找到最新生成卡片，但未能触发 Google Flow 下载事件（建议打开 Flow 窗口查看视频已生成）');
@@ -789,6 +831,10 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
     }
   }
 
+  // 开启 CDP 网络层直链嗅探器（双保险：按钮下载失败时直接通过带签名的 flow-content.google 直链落盘）
+  const sniffer = new FlowMediaSniffer(page);
+  await sniffer.start();
+  try {
   // 记录提交前页面上所有旧视频/旧图的黑名单基线（使用与轮询完全一致的选择器，绝不把旧项目里已有的视频当成新片误下载！）
   const baseline = await page.eval(`(() => {
     const vp = document.querySelector('cdk-virtual-scroll-viewport.tiles-container');
@@ -854,6 +900,7 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
   await sleep(300);
 
   // 点击「開始生成」按钮
+  sniffer.markBaseline();
   const findGenBtn = () => page.eval(`(() => {
     try {
       const btn = document.querySelector(${JSON.stringify(SEL.generateBtn)})
@@ -967,16 +1014,65 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
       };
     }
     // 真实视频渲染至少需要 12 秒，避免刚提交瞬间误判项目顶部已有老卡片
-    if (snap.ready && (stage !== 'video' || Date.now() - submitAt >= 12000)) {
+    const sniffedUrl = sniffer.latest(stage === 'video' ? 'video' : 'image', submitAt);
+    const readyBySniffer = Boolean(sniffedUrl && !snap.loading && (stage !== 'video' || Date.now() - submitAt >= 18000));
+    if ((snap.ready || readyBySniffer) && (stage !== 'video' || Date.now() - submitAt >= 12000)) {
       markStep('6/6 正在下载成片');
       const ext = stage === 'video' ? '.mp4' : '.png';
       const outFile = path.join(dataDir, 'assets', `${shot.id}_${stage}_${Date.now()}${ext}`);
-      try {
-        const saved = await downloadNewestTile(win, page, stage, outFile);
-        return { ok: true, file: saved };
-      } catch (e) {
-        return { ok: false, code: 'ERROR', message: '下载 Google Flow 产物失败：' + String(e.message || e) };
+      let uiErr = null;
+      if (snap.ready) {
+        try {
+          const saved = await downloadNewestTile(win, page, stage, outFile);
+          return { ok: true, file: saved };
+        } catch (e) {
+          uiErr = e;
+        }
       }
+      // 第二顺位双保险：UI 按钮改版或触发失败时，0 秒自动切到 CDP 捕获的高清签名直链落盘（含页内同源 fetch 防 403）
+      const directUrl = sniffer.latest(stage === 'video' ? 'video' : 'image', submitAt) || sniffedUrl;
+      if (directUrl) {
+        try {
+          markStep('6/6 直链双保险下载成片');
+          const minBytes = stage === 'video' ? 20000 : 1000;
+          try {
+            const saved = await downloadDirect({
+              url: directUrl,
+              destFile: outFile,
+              fetchFn: (u, init) => win.webContents.session.fetch(u, init),
+              minBytes,
+              referer: 'https://flow.google.com/',
+            });
+            return { ok: true, file: saved };
+          } catch (sErr) {
+            // 若 session.fetch 遭防盗链 403，改用页面自身上下文 fetch(credentials:'include') 100% 同源拉取
+            const b64 = await page.eval(`(async (u) => {
+              const r = await fetch(u, { credentials: 'include' });
+              if (!r.ok) return { err: 'HTTP ' + r.status };
+              const ct = (r.headers.get('content-type') || '').toLowerCase();
+              if (/text\\/|xml|json|html/.test(ct)) return { err: 'invalid content-type ' + ct };
+              const ab = await r.arrayBuffer();
+              if (ab.byteLength > 150 * 1024 * 1024) return { err: 'media too large ' + ab.byteLength };
+              const bytes = new Uint8Array(ab);
+              let bin = '';
+              const chunk = 0x8000;
+              for (let i = 0; i < bytes.length; i += chunk) {
+                bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+              }
+              return { b64: btoa(bin), size: bytes.length };
+            })(${JSON.stringify(directUrl)})`, 60000).catch((e) => ({ err: String(e.message || e) }));
+            if (b64 && b64.b64 && b64.size >= minBytes) {
+              fs.mkdirSync(path.dirname(outFile), { recursive: true });
+              fs.writeFileSync(outFile, Buffer.from(b64.b64, 'base64'));
+              return { ok: true, file: outFile };
+            }
+            throw new Error(`${sErr.message || sErr}; pageFetch=${b64 && b64.err ? b64.err : 'failed'}`);
+          }
+        } catch (de) {
+          return { ok: false, code: 'ERROR', message: `下载 Google Flow 产物失败（按钮：${uiErr ? uiErr.message : '未命中'}；直链：${de.message || de}）` };
+        }
+      }
+      return { ok: false, code: 'ERROR', message: '下载 Google Flow 产物失败：' + String(uiErr ? uiErr.message : '未找到下载按钮或媒体直链') };
     }
     // 40 秒空转快败守卫：提交后 40 秒内既没出现进度条、也没新增批次、也没出片，绝不傻等 5 分钟！
     if (!sawLoading && Date.now() - submitAt > 40000) {
@@ -994,6 +1090,9 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
   }
 
   return { ok: false, code: 'ERROR', message: '等待 Google Flow 生成超时' };
+  } finally {
+    sniffer.stop();
+  }
 }
 
 module.exports = {

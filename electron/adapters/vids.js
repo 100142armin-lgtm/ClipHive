@@ -1,6 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const { MuseWebPage } = require('./museWebPage');
+const selectorMgr = require('../selectorManager');
+const visionLocator = require('../visionLocator');
 
 // Google Vids (https://vids.new -> docs.google.com/videos/.../edit) 真实网页适配器
 // 基于实测 Wiz GM3 DOM 选择器：
@@ -194,44 +196,76 @@ async function checkSession(win) {
   return { loggedIn: st === 'ready' };
 }
 
-/** 查找 Google Vids 右侧 AI 面板的「生成设定」按钮（兼容混淆类名变动与多语言语义兜底） */
-async function findSettingsButton(page, waitMs = 8000) {
+/** 查找 Google Vids 右侧 AI 面板的「生成设定」多候选按钮（严格先精准匹配「生成設定」，再试简写「設定」，绝不点偏） */
+async function findSettingsCandidates(page, waitMs = 7000) {
+  const rules = selectorMgr.getPlatformRules('vids');
+  const sideSel = rules.sidePanel || SEL.sidePanel;
+  const setSel = rules.settingsBtn || SEL.settingsBtn;
+  const quotaSel = rules.quotaBtn || SEL.quotaBtn;
+  const strictReSrc = '生成設定|生成设置|generation\\s*settings|video\\s*settings|影片設定|视频设置';
+  const broadReSrc = rules.settingsLabelRegex || '生成設定|生成设置|generation\\s*settings|video\\s*settings|影片設定|视频设置|設定|设置|settings|選項|选项|tune';
+  const quotaReSrc = rules.quotaLabelRegex || '(?:還剩|还剩|剩余|剩餘)\\s*\\d+\\s*秒|\\d+\\s*(?:seconds?|secs?|s)\\s*(?:left|remaining)';
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
-    const res = await page.eval(`(() => {
-      // 1. 顺手检测页面上是否已直接露出剩余秒数提示（无需额外点击弹窗即可读出）
-      const qb = document.querySelector(${JSON.stringify(SEL.quotaBtn)});
+    const res = await page.eval(`((sideSel, setSel, quotaSel, strictReSrc, broadReSrc, quotaReSrc) => {
+      const safeRe = (src, fb) => { try { return new RegExp(src, 'i'); } catch { return new RegExp(fb, 'i'); } };
+      const qRe = safeRe(quotaReSrc, '(?:還剩|还剩|剩余|剩餘)\\\\s*\\\\d+\\\\s*秒|\\\\d+\\\\s*(?:seconds?|secs?|s)\\\\s*(?:left|remaining)');
+      const sRe = safeRe(strictReSrc, '生成設定|生成设置|generation\\\\s*settings');
+      const bRe = safeRe(broadReSrc, '生成設定|生成设置|設定|设置|settings|tune');
+      const qb = document.querySelector(quotaSel);
       if (qb) {
         const al = (qb.getAttribute('aria-label') || qb.getAttribute('data-tooltip') || qb.innerText || '').trim();
-        if (/(?:還剩|还剩|剩余|剩餘|seconds?|secs?|left|remaining)/i.test(al)) return { directLabel: al };
+        if (qRe.test(al)) return { directLabel: al, pts: [] };
       }
-      const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document.body;
-      // 2. 精确类名匹配
-      const exact = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
-      if (exact) {
-        const r = exact.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      const panel = document.querySelector(sideSel) || document.body;
+      const directTip = Array.from(panel.querySelectorAll('[aria-label], [data-tooltip]')).find((n) =>
+        qRe.test((n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('data-tooltip') || ''))
+      );
+      if (directTip) {
+        return { directLabel: (directTip.getAttribute('aria-label') || directTip.getAttribute('data-tooltip') || '').trim(), pts: [] };
       }
-      // 3. 语义兜底：按 aria-label / data-tooltip / 按钮文本匹配「生成設定 / 生成设置 / Generation settings」
-      const btns = Array.from(panel.querySelectorAll('button, [role="button"]')).filter((b) => {
-        const r = b.getBoundingClientRect();
-        if (r.width <= 12 || r.height <= 12) return false;
-        const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')).replace(/\s+/g, ' ').trim();
-        return /生成設定|生成设置|generation\s*settings|video\s*settings|影片設定|视频设置/i.test(label);
-      });
-      if (btns.length) {
-        const r = btns[0].getBoundingClientRect();
-        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      const pts = [];
+      const seen = new Set();
+      const pushEl = (el) => {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 12 || r.height <= 12) return;
+        if (panel === document.body && r.left < window.innerWidth * 0.45) return;
+        const x = Math.round(r.left + r.width / 2);
+        const y = Math.round(r.top + r.height / 2);
+        const key = Math.round(x / 10) + ':' + Math.round(y / 10);
+        if (seen.has(key)) return;
+        seen.add(key);
+        pts.push({ x, y });
+      };
+      // 第一顺位：精确类名；第二顺位：明确含「生成設定/Generation settings」；第三顺位：右侧栏简写「設定/tune」
+      pushEl(document.querySelector(setSel));
+      const allBtns = Array.from(panel.querySelectorAll('button, [role="button"]'));
+      for (const b of allBtns) {
+        const lb = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')).replace(/\\s+/g, ' ').trim();
+        if (sRe.test(lb)) pushEl(b);
       }
+      for (const b of allBtns) {
+        const lb = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')).replace(/\\s+/g, ' ').trim();
+        if (bRe.test(lb)) pushEl(b);
+      }
+      if (pts.length) return { directLabel: '', pts };
       return null;
-    })()`).catch(() => null);
+    })(${JSON.stringify(sideSel)}, ${JSON.stringify(setSel)}, ${JSON.stringify(quotaSel)}, ${JSON.stringify(strictReSrc)}, ${JSON.stringify(broadReSrc)}, ${JSON.stringify(quotaReSrc)})`).catch(() => null);
     if (res) return res;
     await sleep(450);
   }
   return null;
 }
 
-/** 读取 Google Vids 真实剩余秒数额度（耐心等待侧栏加载 + 语义兜底点击生成设定弹窗） */
+async function findSettingsButton(page, waitMs = 5000) {
+  const res = await findSettingsCandidates(page, waitMs);
+  if (!res) return null;
+  if (res.directLabel) return { directLabel: res.directLabel };
+  return res.pts && res.pts.length ? res.pts[0] : null;
+}
+
+/** 读取 Google Vids 真实剩余秒数额度（三保险：零点击直读 + 多候选依次点击防点偏 + AI 视觉定位兜底） */
 async function readQuota(win) {
   const page = new MuseWebPage(win.webContents);
   if (!/docs\.google\.com\/videos\//i.test(page.url())) {
@@ -243,21 +277,12 @@ async function readQuota(win) {
 
   const opened = await ensureAiSidebarOpen(page, '9:16');
   if (!opened) throw new Error('未能打开 Google Vids 右侧 AI 短片面板');
+  await selectModeTab(page, false).catch(() => {});
 
-  try {
-    const hit = await findSettingsButton(page, 9000);
-    if (!hit) throw new Error('未找到 Google Vids 生成设置按钮');
-    if (hit.directLabel) {
-      const direct = parseVidsQuotaLabel(hit.directLabel);
-      if (direct.remainingSec !== null) return direct;
-    }
-    if (hit.x !== undefined) {
-      await page.clickAt(hit.x, hit.y);
-    }
-
-    const deadline = Date.now() + 9000;
+  const readPopupQuota = async (waitMs = 3500) => {
+    const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
-      await sleep(350);
+      await sleep(320);
       const label = await page.eval(`(() => {
         const qb = document.querySelector(${JSON.stringify(SEL.quotaBtn)});
         if (qb) {
@@ -270,15 +295,14 @@ async function readQuota(win) {
           document.querySelector(${JSON.stringify(SEL.sidePanel)}),
         ].filter(Boolean);
         for (const root of roots) {
-          // 优先检查带剩余秒数 aria-label / data-tooltip 的节点
           const tipNode = Array.from(root.querySelectorAll('[aria-label], [data-tooltip]')).find((n) =>
-            /(?:還剩|还剩|剩余|剩餘)\s*\d+\s*秒|\d+\s*(?:seconds?|secs?|s)\s*(?:left|remaining)/i.test((n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('data-tooltip') || ''))
+            /(?:還剩|还剩|剩余|剩餘)\\s*\\d+\\s*秒|\\d+\\s*(?:seconds?|secs?|s)\\s*(?:left|remaining)|\\d+\\s*(?:clips?|videos?|條|条)\\s*(?:left|remaining|剩)/i.test((n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('data-tooltip') || ''))
           );
           if (tipNode) {
             return (tipNode.getAttribute('aria-label') || tipNode.getAttribute('data-tooltip') || '').trim();
           }
           const txt = root.innerText || '';
-          const m = /(?:還剩|还剩|剩余|剩餘)\s*\d+\s*秒|\d+\s*(?:seconds?|secs?|s)\s*(?:left|remaining)/i.exec(txt);
+          const m = /(?:還剩|还剩|剩余|剩餘)\\s*\\d+\\s*秒|\\d+\\s*(?:seconds?|secs?|s)\\s*(?:left|remaining)|\\d+\\s*(?:clips?|videos?|條|条)\\s*(?:left|remaining|剩)/i.exec(txt);
           if (m) return m[0];
         }
         return '';
@@ -288,7 +312,39 @@ async function readQuota(win) {
         if (parsed.remainingSec !== null) return parsed;
       }
     }
-    throw new Error('未能从生成设定中读取到剩余秒数');
+    return null;
+  };
+
+  try {
+    const found = await findSettingsCandidates(page, 7000);
+    if (found && found.directLabel) {
+      const direct = parseVidsQuotaLabel(found.directLabel);
+      if (direct.remainingSec !== null) return direct;
+    }
+    const pts = (found && found.pts) ? [...found.pts] : [];
+    for (const pt of pts.slice(0, 4)) {
+      await page.pressEscape().catch(() => {});
+      await sleep(220);
+      await page.clickAt(pt.x, pt.y);
+      const parsed = await readPopupQuota(3600);
+      if (parsed) return parsed;
+    }
+    // 终极兜底：请 Gemini 视觉识别右侧 AI 短片面板里的「生成设置 / 滑块」按钮
+    await page.pressEscape().catch(() => {});
+    const vPt = await visionLocator.locateButtonInWindow(
+      win,
+      'The Generation Settings (生成設定 / sliders / tune) icon button next to the Generate button inside the right-hand Google Vids AI Video sidebar'
+    );
+    if (vPt) {
+      await page.clickAt(vPt.x, vPt.y);
+      const parsed = await readPopupQuota(4500);
+      if (parsed) return parsed;
+    }
+    const diag = await page.eval(`(() => {
+      const dlgs = Array.from(document.querySelectorAll('[role="dialog"], [role="menu"]')).map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 2);
+      return dlgs.length ? '弹窗=[' + dlgs.join(' ; ') + ']' : '';
+    })()`).catch(() => '');
+    throw new Error(`未能从生成设定中读取到剩余秒数${diag ? ' · ' + diag : ''}`);
   } finally {
     await page.pressEscape().catch(() => {});
   }

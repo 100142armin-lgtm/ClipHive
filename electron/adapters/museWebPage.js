@@ -1,5 +1,6 @@
 // 基于 Electron webContents.debugger (CDP) 的页面控制器
 // 即使在后台隐藏窗口中，也能可靠地上传文件、真实点击按钮和输入文本
+const { installVisibilityGuard } = require('../visibilityGuard');
 
 class MuseWebPage {
   constructor(wc) {
@@ -17,6 +18,8 @@ class MuseWebPage {
       await this.wc.debugger.sendCommand('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
       // 全局静默拦截系统原生文件选择弹窗，防止后台自动化点上传按钮时在桌面弹出 Windows「打开」窗口
       await this.wc.debugger.sendCommand('Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {});
+      // 隐藏窗口防冻结守卫：伪装页面前台可见 + rAF 45ms 兜底驱动（绝不篡改 Object.prototype）
+      await installVisibilityGuard((m, p) => this.wc.debugger.sendCommand(m, p)).catch(() => {});
     }
     return this.wc.debugger.sendCommand(method, params);
   }

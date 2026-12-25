@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 
 import type { AppState } from '../types';
 
 type ReverseShot = { time: string; cn: string; en: string };
+type FissionVariant = { id: string; title: string; angle: string; cnPrompt: string; enPrompt: string; qcCriteria: string };
 type HistoryItem = {
   id: string;
   at: number;
@@ -70,6 +71,11 @@ export default function ReversePrompt({
   const [qcCriteria, setQcCriteria] = useState('');
   const [usedModel, setUsedModel] = useState('');
   const [history, setHistory] = useState<HistoryItem[]>(() => loadHistory());
+  const [fissionDir, setFissionDir] = useState('');
+  const [fissionCount, setFissionCount] = useState(3);
+  const [fissionBusy, setFissionBusy] = useState(false);
+  const [fissionErr, setFissionErr] = useState('');
+  const [variants, setVariants] = useState<FissionVariant[]>([]);
   const [leftPct, setLeftPct] = useState<number>(() => loadSplitPct());
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [draggingSplit, setDraggingSplit] = useState(false);
@@ -207,6 +213,27 @@ export default function ReversePrompt({
     setTimeout(() => setCopied(''), 2000);
   };
 
+  const buildOptimizeCopyText = (item: { title: string; cn: string; en: string; qc: string }) => {
+    const isImg = mediaKind === 'image';
+    return [
+      `请作为顶级商业影视导演与 AI ${isImg ? '生图' : '视频'}提示词专家，帮我深度精修优化下面这套「${item.title || '爆款复刻'}」提示词，让最终生成成片最大程度还原甚至超越参考爆款的质感与表现力：`,
+      `优化要求：`,
+      `1. 告别空洞大框词，补足具体的镜头焦段/景别变化、人物外貌服装材质锚点、细微表情与物理动作轨迹、主光/逆光色温与前景/背景景深层次；`,
+      `2. ${isImg ? '确保画面构图张力、材质细节与光影层次可直接用于高质量生图。' : '拆分成清晰可执行的时间线分镜（每段 4-8 秒），并补全每一镜的 Sound: 声音/拟音/语气层，确保直接粘贴到 Google Flow / Muse AI / Google Vids 就能稳定出片不穿帮。'}`,
+      `3. 先给我输出精修后的【中文分镜说明】+【可直接生成的英文提示词】，等我确认满意后再讨论派单！`,
+      '',
+      item.cn ? `【当前中文提示词】\n${item.cn}` : '',
+      item.en ? `【当前英文提示词】\n${item.en}` : '',
+      item.qc ? `【当前验收标准】${item.qc}` : '',
+    ].filter(Boolean).join('\n');
+  };
+
+  const sendForPolish = (item: { title: string; cn: string; en: string; qc: string }) => {
+    if (!item.en.trim() && !item.cn.trim()) return;
+    const payload = buildOptimizeCopyText(item) + '\n\n（重要：现在先和我一起打磨优化剧本与提示词细节，暂时不要派单开工，等我说“定稿开工”再派单！）';
+    onSendToCaptain(payload);
+  };
+
   const sendToBoss = () => {
     if (!enPrompt && !cnPrompt) return;
     const isImg = mediaKind === 'image';
@@ -219,6 +246,56 @@ export default function ReversePrompt({
       `\n请队长根据以上我定稿的提示词，结合当前可用兵力，帮我${isImg ? '生图' : '拆解成串联分镜'}并确认或立即派单！`,
     ].filter(Boolean).join('\n');
     onSendToCaptain(lines);
+  };
+
+  const runFission = async () => {
+    if (!enPrompt.trim() && !cnPrompt.trim()) return;
+    setFissionBusy(true);
+    setFissionErr('');
+    try {
+      const r = await window.hive.commanderFissionPrompts({
+        title,
+        styleSummary,
+        soundDesign,
+        cnPrompt,
+        enPrompt,
+        qcCriteria,
+        directions: fissionDir,
+        count: fissionCount,
+        mediaKind,
+      });
+      setVariants(r.variants || []);
+    } catch (e: unknown) {
+      setFissionErr(String((e as { message?: string })?.message || e || '批量裂变失败').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, ''));
+    } finally {
+      setFissionBusy(false);
+    }
+  };
+
+  const sendVariantToBoss = (v: FissionVariant) => {
+    const isImg = mediaKind === 'image';
+    const text = [
+      `【爆款裂变二创定稿 · ${v.title}】`,
+      `创意切入点：${v.angle}`,
+      `目标类型：${isImg ? '参考生图（请使用 mediaType: "image"）' : '参考拍视频'}`,
+      v.cnPrompt ? `\n中文分镜提示词：\n${v.cnPrompt}` : '',
+      v.enPrompt ? `\n英文高细节提示词：\n${v.enPrompt}` : '',
+      v.qcCriteria ? `\n验收标准（qcCriteria）：${v.qcCriteria}` : '',
+      `\n请队长按以上二创变体提示词，结合可用兵力规划并派单开工！`,
+    ].filter(Boolean).join('\n');
+    onSendToCaptain(text);
+  };
+
+  const sendAllVariantsToBoss = () => {
+    if (!variants.length) return;
+    const isImg = mediaKind === 'image';
+    const blocks = variants.map((v, i) => [
+      `=== 变体 ${i + 1}：${v.title}（${v.angle}）===`,
+      `中文：${v.cnPrompt}`,
+      `英文：${v.enPrompt}`,
+      `验收标准：${v.qcCriteria}`,
+    ].join('\n')).join('\n\n');
+    onSendToCaptain(`【爆款批量裂变 · 共 ${variants.length} 套二创方案】\n目标类型：${isImg ? '批量生图（mediaType: "image"）' : '批量拍视频'}\n\n${blocks}\n\n请队长先复述每条变体的派单池分配方案，或直接并行派发给可用平台池开工！`);
   };
 
   return (
@@ -443,7 +520,7 @@ export default function ReversePrompt({
                 </div>
                 <textarea
                   className="rp-textarea"
-                  style={{ minHeight: expandedField === 'cn' ? '24rem' : '11rem', fontSize: '.9rem', lineHeight: 1.68 }}
+                  style={{ minHeight: expandedField === 'cn' ? 'clamp(22rem, 48vh, 40rem)' : 'clamp(10.5rem, 22vh, 22rem)', fontSize: '.92rem', lineHeight: 1.68 }}
                   value={cnPrompt}
                   onChange={(e) => setCnPrompt(e.target.value)}
                 />
@@ -461,7 +538,7 @@ export default function ReversePrompt({
                 </div>
                 <textarea
                   className="rp-textarea"
-                  style={{ minHeight: expandedField === 'en' ? '28rem' : '13rem', fontSize: '.86rem', lineHeight: 1.62, fontFamily: 'Consolas, "Cascadia Mono", monospace' }}
+                  style={{ minHeight: expandedField === 'en' ? 'clamp(26rem, 54vh, 44rem)' : 'clamp(12.5rem, 26vh, 26rem)', fontSize: '.88rem', lineHeight: 1.62, fontFamily: 'Consolas, "Cascadia Mono", monospace' }}
                   value={enPrompt}
                   onChange={(e) => setEnPrompt(e.target.value)}
                 />
@@ -479,7 +556,7 @@ export default function ReversePrompt({
                 </div>
                 <textarea
                   className="rp-textarea"
-                  style={{ minHeight: expandedField === 'qc' ? '10rem' : '4.6rem', fontSize: '.88rem', lineHeight: 1.58 }}
+                  style={{ minHeight: expandedField === 'qc' ? 'clamp(10rem, 22vh, 18rem)' : 'clamp(4.6rem, 9vh, 9rem)', fontSize: '.88rem', lineHeight: 1.58 }}
                   value={qcCriteria}
                   onChange={(e) => setQcCriteria(e.target.value)}
                 />
@@ -488,13 +565,118 @@ export default function ReversePrompt({
               <div className="row" style={{ marginTop: '.35rem', gap: '.45rem', flexWrap: 'wrap' }}>
                 <button className="btn ghost sm" onClick={() => copyText(enPrompt, '英文提示词')}>📋 复制英文词</button>
                 <button className="btn ghost sm" onClick={() => copyText(`【中文】\n${cnPrompt}\n\n【英文】\n${enPrompt}`, '中英全套')}>📋 复制中英全套</button>
+                <button
+                  className="btn ghost sm"
+                  title="复制带专业导演精修指令的完整文本，直接粘贴到 ChatGPT / 网页版 Gemini / Claude 或其他软件继续打磨细节"
+                  onClick={() => copyText(buildOptimizeCopyText({ title, cn: cnPrompt, en: enPrompt, qc: qcCriteria }), '带优化指令版（可直接粘到其他 AI 软件精修）')}
+                >
+                  ✨ 复制「带优化指令」
+                </button>
                 <div className="spacer" />
-                <button className="btn ok" onClick={sendToBoss}>🚀 发送给队长去成片</button>
+                <button
+                  className="btn ghost sm"
+                  title="先送到指挥台让队长帮你润色补充更细腻的画面与动作，暂不直接派单"
+                  onClick={() => sendForPolish({ title, cn: cnPrompt, en: enPrompt, qc: qcCriteria })}
+                >
+                  💬 发指挥先打磨
+                </button>
+                <button className="btn ok" onClick={sendToBoss}>🚀 直接发队长成片</button>
               </div>
             </>
           )}
         </div>
       </div>
+
+      {/* 中下区：爆款一键批量裂变 N 个高细节二创变体 */}
+      {(enPrompt || cnPrompt) && (
+        <div className="card" style={{ marginTop: '1.1rem' }}>
+          <div className="card-head">
+            <h3>🧬 爆款一键批量裂变（保留爆款运镜与光影基因，一次衍生多套高细节二创）</h3>
+            {variants.length > 0 && (
+              <div className="row" style={{ gap: '.4rem' }}>
+                <button
+                  className="btn ghost sm"
+                  onClick={() => copyText(variants.map((v, i) => `【变体 ${i + 1} · ${v.title}】\n${v.angle}\n\n中文：\n${v.cnPrompt}\n\n英文：\n${v.enPrompt}`).join('\n\n---\n\n'), `全部 ${variants.length} 套裂变词`)}
+                >
+                  📋 一键复制全部变体
+                </button>
+                <button className="btn ok sm" onClick={sendAllVariantsToBoss}>
+                  🚀 打包 {variants.length} 套发队长
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="row" style={{ gap: '.55rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              style={{ flex: 1, minWidth: '18rem' }}
+              value={fissionDir}
+              onChange={(e) => setFissionDir(e.target.value)}
+              disabled={fissionBusy}
+              placeholder="可选：指定裂变方向（例：1. 换成圣诞老人 2. 换成小熊猫 3. 换成金毛犬；留空则由 AI 自动策划多角度爆款变体）"
+            />
+            <select
+              value={fissionCount}
+              disabled={fissionBusy}
+              style={{ width: 'auto', padding: '.48rem .65rem' }}
+              onChange={(e) => setFissionCount(Number(e.target.value))}
+            >
+              <option value={2}>裂变 2 套</option>
+              <option value={3}>裂变 3 套</option>
+              <option value={4}>裂变 4 套</option>
+              <option value={5}>裂变 5 套</option>
+            </select>
+            <button className="btn" disabled={fissionBusy} onClick={runFission}>
+              {fissionBusy ? '🧠 正在裂变高细节变体…' : `🧬 一键裂变 ${fissionCount} 套`}
+            </button>
+          </div>
+          {fissionErr && <div className="note-box bad-t" style={{ marginTop: '.6rem' }}>{fissionErr}</div>}
+
+          {variants.length > 0 && (
+            <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '.85rem', marginTop: '.9rem' }}>
+              {variants.map((v, idx) => (
+                <div key={v.id} style={{ padding: '.8rem .9rem', borderRadius: '.75rem', border: '1px solid var(--line)', background: 'var(--surface)', display: 'flex', flexDirection: 'column', gap: '.45rem' }}>
+                  <div className="row" style={{ justifyContent: 'space-between', gap: '.4rem' }}>
+                    <strong style={{ fontSize: '.92rem' }}>#{idx + 1} {v.title}</strong>
+                    <span className="tag t-approved">二创变体</span>
+                  </div>
+                  {v.angle && <div className="muted" style={{ fontSize: '.8rem' }}>💡 {v.angle}</div>}
+                  <label style={{ margin: '.15rem 0 0', fontSize: '.76rem' }}>🇨🇳 中文高细节提示词（可改）</label>
+                  <textarea
+                    className="rp-textarea"
+                    style={{ minHeight: '6.5rem', fontSize: '.84rem', lineHeight: 1.55 }}
+                    value={v.cnPrompt}
+                    onChange={(e) => setVariants((prev) => prev.map((x) => (x.id === v.id ? { ...x, cnPrompt: e.target.value } : x)))}
+                  />
+                  <label style={{ margin: '.1rem 0 0', fontSize: '.76rem' }}>🎬 英文执行提示词（可改）</label>
+                  <textarea
+                    className="rp-textarea"
+                    style={{ minHeight: '7.5rem', fontSize: '.8rem', lineHeight: 1.5, fontFamily: 'Consolas, "Cascadia Mono", monospace' }}
+                    value={v.enPrompt}
+                    onChange={(e) => setVariants((prev) => prev.map((x) => (x.id === v.id ? { ...x, enPrompt: e.target.value } : x)))}
+                  />
+                  <div className="row" style={{ gap: '.35rem', flexWrap: 'wrap', marginTop: '.2rem' }}>
+                    <button className="btn ghost sm" onClick={() => copyText(v.enPrompt, `变体 #${idx + 1} 英文词`)}>📋 复制英文</button>
+                    <button
+                      className="btn ghost sm"
+                      onClick={() => copyText(buildOptimizeCopyText({ title: v.title, cn: v.cnPrompt, en: v.enPrompt, qc: v.qcCriteria }), `变体 #${idx + 1} 带优化指令版`)}
+                    >
+                      ✨ 复制优化版
+                    </button>
+                    <button
+                      className="btn ghost sm"
+                      onClick={() => sendForPolish({ title: v.title, cn: v.cnPrompt, en: v.enPrompt, qc: v.qcCriteria })}
+                    >
+                      💬 指挥打磨
+                    </button>
+                    <div className="spacer" />
+                    <button className="btn ok sm" onClick={() => sendVariantToBoss(v)}>🚀 发队长</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 底部：最近提词历史库（永久保存在本地，随时复用改词） */}
       {history.length > 0 && (

@@ -185,9 +185,10 @@ async function callGeminiNative({ key, base, model, promptText, images = [], med
       const f = item.file;
       const ext = path.extname(f).toLowerCase();
       const isVideo = item.mimeType ? /^video\//i.test(item.mimeType) : /\.(?:mp4|webm|mov)$/i.test(ext);
-      const maxBytes = isVideo ? 14 * 1024 * 1024 : 4 * 1024 * 1024;
+      const isAudio = item.mimeType ? /^audio\//i.test(item.mimeType) : /\.(?:wav|mp3|m4a|ogg)$/i.test(ext);
+      const maxBytes = isVideo ? 14 * 1024 * 1024 : isAudio ? 10 * 1024 * 1024 : 4 * 1024 * 1024;
       if (fs.statSync(f).size <= maxBytes) {
-        const mimeType = item.mimeType || (ext === '.mp4' ? 'video/mp4' : ext === '.webm' ? 'video/webm' : ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg');
+        const mimeType = item.mimeType || (ext === '.mp4' ? 'video/mp4' : ext === '.webm' ? 'video/webm' : ext === '.wav' ? 'audio/wav' : ext === '.mp3' ? 'audio/mpeg' : ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg');
         parts.push({ inlineData: { mimeType, data: fs.readFileSync(f).toString('base64') } });
       }
     } catch { /* skip unreadable */ }
@@ -941,27 +942,31 @@ async function _reversePromptSingle({ key, base, model, mediaFile, isVideo, user
     ? `\nUSER EXTRA REQUIREMENT / ADAPTATION HINT: ${String(userHint).trim().slice(0, 400)}`
     : '';
 
-  const promptText = `You are a world-class AI video/image prompt engineer and commercial film director (following the Muse Video 2.0 & Google Veo structured timeline prompting standard).
-Analyze the attached ${isVideo ? 'reference VIDEO (watch every shot, motion, camera move, lighting, and listen to audio/sound carefully)' : 'reference IMAGE (inspect composition, subject, pose, lighting, lens, color palette, and texture carefully)'} and reverse-engineer a production-grade generation prompt that can reproduce the look, feel, camera language, pacing, and action at 90%+ fidelity.${hintBlock}
+  const promptText = `You are a world-class commercial film director, cinematographer, and AI video prompt architect (mastering Google Veo 3 / Flow, Muse AI, and Runway visual fidelity).
+Analyze the attached ${isVideo ? 'reference VIDEO (watch EVERY single shot, camera move, lens focal length, lighting shift, facial micro-expression, fabric/particle physics, and listen carefully to dialogue/SFX/BGM)' : 'reference IMAGE (inspect framing, focal length, lighting direction, skin/fabric texture, color palette, and background depth)'} and reverse-engineer an ULTRA-DETAILED, EXECUTION-READY production prompt that reproduces the reference at 90%+ visual fidelity.${hintBlock}
 
-Follow these strict prompting principles:
-1. Visual Separation: Describe subject appearance, clothing, props, setting, lighting, color grading, film/camera texture, and aspect ratio concretely.
-2. ${isVideo ? 'Shot-by-Shot Timeline: Break the video into exact time-stamped shots (e.g. "1. [0-4s] ...", "2. [4-8s] ..."). If it is one continuous shot, explicitly note "one continuous shot, no cuts". Include specific camera movements (dolly in, tracking shot, handheld, arc, pan, tilt), subtle facial expressions (blinking, smile developing, head tilt), and body/object physics.' : 'Composition & Style Lock: Capture exact framing (close-up, medium, wide), camera angle, focal length/depth of field, lighting direction, and mood.'}
-3. ${isVideo ? 'Native Audio & Sound Layer: Describe speech language, tone, exact quoted dialogue if any, ambient sound, and SFX in a dedicated "Sound:" section (or "no speech, ambient..." if silent).' : 'No filler buzzwords like "8k masterpiece" — use concrete photographic & cinematographic descriptions.'}
-4. Bilingual Deliverables: Provide BOTH a clear Chinese breakdown (so the boss can easily read and edit any detail) AND a complete, self-contained English prompt ready to paste into Google Flow / Muse AI / Google Vids.
+STRICT ANTI-VAGUENESS RULES (CRITICAL):
+1. ZERO generic filler words! NEVER write lazy umbrella phrases like "epic cinematic look", "high quality", "dramatic lighting", "beautiful scene" alone. Instead, specify EXACT visual anchors:
+   - Subject Anchor: exact age, ethnicity, hair texture/color, facial features, clothing cut/fabric/color/wear, accessories.
+   - Physical Action & Micro-Expression: concrete verbs and physics (e.g. "slowly raises right wooden staff to chest height, wind ripples brown linen cloak from left to right, blinks slowly then furrows brow, lips part naturally").
+   - Camera & Lens: exact shot size (extreme wide / medium close-up / low-angle OTS), focal length feel (24mm wide / 50mm natural / 85mm shallow DOF), camera movement trajectory (steady slow push-in / handheld subtle breathing / lateral dolly left-to-right), pacing.
+   - Lighting & Color Palette: light source & angle (golden-hour rim backlight from upper-right, soft volumetric dust rays, cool teal shadows vs warm amber highlights), foreground/midground/background depth layers.
+2. ${isVideo ? 'Shot-by-Shot Execution Breakdown: Split into exact time-stamped 4s-8s shots (e.g. "0-4s", "4-8s", "8-12s"). Every single shot\'s English prompt MUST be rich and self-contained enough to paste directly into Google Flow / Muse / Vids to reproduce that exact clip!' : 'Composition & Material Lock: Capture exact framing, lens depth, foreground/background layering, skin/material texture, and lighting geometry so an image model reproduces it faithfully.'}
+3. ${isVideo ? 'Native Audio & Sound Layer: In EVERY shot and summary, include a concrete "Sound:" specification (exact spoken language & tone, ambient acoustics, foley SFX, music instrumentation & tempo — or explicitly "no speech, ambient wind and distant waves" if silent).' : 'Specify exact photographic texture (film grain, natural lens falloff, color temperature).'}
+4. Bilingual Deliverables: Provide BOTH a detailed, easy-to-edit Chinese breakdown AND a rich, concrete, ready-to-run English prompt.
 
 Return ONLY a valid JSON object:
 {
   "title": "简短中文标题（15字以内）",
   "duration_est": "${isVideo ? '约 X 秒（共 N 个镜头）' : '静态参考图'}",
-  "style_summary": "画面风格、色调、光影与镜头质感总结（中文）",
-  "sound_design": "${isVideo ? '对白、语气、BGM 与环境音效拆解（中文）' : '无音频（静图）'}",
+  "style_summary": "画面风格、焦段景深、主光/逆光色温与色彩分级拆解（中文，拒绝空话）",
+  "sound_design": "${isVideo ? '语种、对白语气、环境底噪、拟音音效与 BGM 配器拆解（中文）' : '无音频（静图）'}",
   "shots": [
-    {"time": "${isVideo ? '0-4s' : '主画面'}", "cn": "该镜头中文详细描述（方便老板修改）", "en": "Detailed English prompt for this shot"}
+    {"time": "${isVideo ? '0-4s' : '主画面'}", "cn": "该镜头中文高细节拆解（景别运镜 + 人物服装外貌 + 具体动作微表情 + 光影 + 声音，方便老板逐项微调）", "en": "Ultra-concrete, self-contained English generation prompt for this exact shot (framing + lens + subject appearance/outfit + physical motion + lighting + Sound: layer)"}
   ],
-  "cn_full_prompt": "完整中文版反推提示词（含风格基调、逐镜时间线/构图与声音，方便老板直接修改）",
-  "en_full_prompt": "Complete, ready-to-run English reproduction prompt (structured with timeline + camera + lighting + Sound: layer, 90%+ fidelity)",
-  "qc_criteria": "根据原片提炼的核心验收标准（中文一句话，供后续 AI 审片对照）"
+  "cn_full_prompt": "完整高密度中文版反推提示词（含视觉锚点、逐镜时间线细节与声音层，方便老板直接修改）",
+  "en_full_prompt": "Complete, ultra-detailed English reproduction prompt (concrete visual anchors + shot-by-shot camera/action/lighting + Sound: layer, zero vague buzzwords)",
+  "qc_criteria": "根据原片提炼的核心防穿帮验收标准（中文一句话，供后续 AI 审片对照）"
 }`;
 
   let rawText = '';
@@ -1096,4 +1101,170 @@ Return ONLY the final rewritten English prompt text (no quotes, no markdown fenc
   return { ok: true, prompt: rewritten, usedModel };
 }
 
-module.exports = { PROVIDERS, detect, parseKeyList, clearKeyCooldowns, fetchModels, pickModel, resolve, storyboard, directFromAssets, demoDirectFromAssets, parseStoryboard, visualQcCheck, testVisualKey, nativeCaptainChat, reversePromptFromMedia, rewritePromptForRevision, formatHttpError };
+/**
+ * 用 Gemini 原生听音轨，把「老板定稿台词」强制对齐到精确秒级时间轴（零额外语音 API 费用）。
+ * - 严格保留原文用字（绝不胡乱改写），只标出每句起止秒数；
+ * - 若整段音轨没有清晰人声对白（纯音乐/静音/反应镜头），明确返回空数组 []，不强加假字幕。
+ */
+async function alignSubtitlesWithAudio({ key, base = '', model = '', audioFile, text = '', duration = 0, fetchFn = fetch }) {
+  const keys = parseKeyList(key);
+  if (!keys.length || !audioFile || !fs.existsSync(audioFile) || !String(text || '').trim()) return null;
+  return withKeyPool(key, async (singleKey) => {
+    const k = String(singleKey || '').trim();
+    if (!isGoogleGeminiKey(base, k)) return null;
+    const promptText = `You are a precision forced-alignment subtitle timer.
+Listen to the attached audio clip (total duration ~${Number(duration || 0).toFixed(2)} seconds).
+The EXACT reference script intended for this clip is:
+"""
+${String(text).trim().slice(0, 800)}
+"""
+
+Rules:
+1. If there is NO spoken speech in the audio (only music, ambient noise, or silence), return {"has_speech": false, "cues": []}.
+2. If speech IS present, split the EXACT reference script into short readable subtitle lines (<= 34 chars for Latin languages, <= 16 chars for Chinese/Japanese/Korean) and assign accurate start/end timestamps in seconds (within [0, ${Number(duration || 10).toFixed(2)}]).
+3. Preserve the exact spelling and wording of the reference script verbatim; do not translate or rewrite it.
+4. Ensure timestamps are strictly monotonic and non-overlapping.
+
+Return ONLY valid JSON:
+{"has_speech": true, "cues": [{"start": 0.15, "end": 2.40, "text": "..."}]}`;
+
+    const g = await callGeminiNative({
+      key: k,
+      base,
+      model: model || 'gemini-3.5-flash-lite',
+      promptText,
+      mediaFiles: [{ file: audioFile, mimeType: 'audio/wav' }],
+      temperature: 0.1,
+      maxOutputTokens: 1200,
+      fetchFn,
+    });
+    const o = extractJson(g.text);
+    if (!o) return null;
+    if (o.has_speech === false) return [];
+    const cues = Array.isArray(o.cues) ? o.cues : (Array.isArray(o) ? o : null);
+    if (!cues) return null;
+    return cues
+      .map((c) => ({ start: Number(c.start), end: Number(c.end), text: String(c.text || '').trim() }))
+      .filter((c) => c.text && Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start);
+  });
+}
+
+/**
+ * 抗改版防线 ②：Gemini 视觉 UI 元素定位（只在常规 DOM 规则全部失效时触发，平时 0 消耗）
+ * 返回页面截图内目标按钮中心的归一化坐标 [0..1000]
+ */
+async function locateUiElementByVision({ key, base = '', model = '', imageBase64, mimeType = 'image/jpeg', targetDescription = '', fetchFn = fetch }) {
+  const keys = parseKeyList(key);
+  if (!keys.length || !imageBase64 || !targetDescription) return { found: false, reason: '缺少视觉定位参数' };
+  return withKeyPool(key, async (singleKey) => {
+    const k = String(singleKey || '').trim();
+    if (!isGoogleGeminiKey(base, k)) return { found: false, reason: '视觉定位需要 Google Gemini API Key' };
+    const promptText = `You are a precision UI automation visual locator.
+Look carefully at this browser screenshot and find the EXACT clickable center of the requested UI element:
+TARGET: ${String(targetDescription).trim()}
+
+Coordinate system:
+- x is horizontal from 0 (left edge) to 1000 (right edge).
+- y is vertical from 0 (top edge) to 1000 (bottom edge).
+- Return found: false if the requested element is NOT visible on screen.
+
+Return ONLY valid JSON:
+{"found": true, "x": 920, "y": 42, "reason": "short note of what button you located"}`;
+    const g = await callGeminiNative({
+      key: k,
+      base,
+      model: model || 'gemini-3.5-flash-lite',
+      promptText,
+      inlineParts: [{ inlineData: { mimeType, data: imageBase64 } }],
+      temperature: 0.05,
+      maxOutputTokens: 256,
+      fetchFn,
+    });
+    const o = extractJson(g.text);
+    if (!o || !o.found) return { found: false, reason: String((o && o.reason) || '未在画面中识别到目标按钮') };
+    return { found: true, x: Number(o.x), y: Number(o.y), reason: String(o.reason || '').trim(), usedModel: g.usedModel };
+  });
+}
+
+/**
+ * 爆款提词一键批量裂变（生成 2~5 套高细节二创变体，保留原爆款运镜节奏与光影基因，替换主角/场景/情绪切入点）
+ */
+async function fissionReversePrompts({
+  key, base = '', model = '',
+  title = '', styleSummary = '', soundDesign = '', cnPrompt = '', enPrompt = '', qcCriteria = '',
+  directions = '', count = 3, mediaKind = 'video', fetchFn = fetch,
+}) {
+  const keys = parseKeyList(key);
+  if (!keys.length) throw new Error('请先到「设置」配置免费 Google Gemini API Key，即可使用批量裂变！');
+  const n = Math.max(2, Math.min(5, Number(count) || 3));
+  return withKeyPool(key, async (singleKey) => {
+    const k = String(singleKey || '').trim();
+    const dirBlock = String(directions || '').trim()
+      ? `USER SPECIFIED VARIATION DIRECTIONS:\n${String(directions).trim().slice(0, 800)}`
+      : `Auto-design ${n} high-retention viral creative angles (distinct subjects, settings, or emotional hooks while keeping the exact proven camera rhythm, pacing, and lighting DNA of the original hit).`;
+    const promptText = `You are a viral short-video creative director and prompt engineer.
+Based on the master reverse-engineered ${mediaKind === 'image' ? 'IMAGE' : 'VIDEO'} prompt below, generate ${n} DISTINCT, ULTRA-DETAILED, EXECUTION-READY derivative variations.
+
+MASTER TEMPLATE:
+- Title: ${title}
+- Style & Lighting DNA: ${styleSummary}
+- Sound Design DNA: ${soundDesign}
+- Master Chinese Prompt: ${cnPrompt}
+- Master English Prompt: ${enPrompt}
+- Master QC Criteria: ${qcCriteria}
+
+${dirBlock}
+
+REQUIREMENTS FOR EVERY VARIATION:
+1. Keep the proven camera choreography, shot rhythm, lens depth, and visual punch of the master hit.
+2. Replace vague adjectives with concrete, filmable visual details (subject appearance, clothing fabric/color, specific physical actions/micro-expressions, lighting angle/color temperature, foreground/background depth, and explicit "Sound:" layer).
+3. Make every English prompt self-contained and immediately pasteable into Google Flow / Muse AI / Google Vids / Runway / Kling.
+
+Return ONLY valid JSON:
+{
+  "variants": [
+    {
+      "title": "变体简短中文标题（15字以内）",
+      "angle": "本变体的核心创意卖点（中文一句话）",
+      "cn_prompt": "完整高细节中文版提示词（含逐镜画面动作与声音，方便老板修改）",
+      "en_prompt": "Complete, ultra-detailed English generation prompt (framing, lens, concrete subject/action/lighting, Sound: layer)",
+      "qc_criteria": "本变体核心防穿帮验收标准（中文一句话）"
+    }
+  ]
+}`;
+    let rawText = '';
+    let usedModel = model || 'gemini-3.5-flash-lite';
+    if (isGoogleGeminiKey(base, k)) {
+      const g = await callGeminiNative({
+        key: k, base, model: usedModel, promptText, temperature: 0.55, maxOutputTokens: 4096, fetchFn,
+      });
+      rawText = g.text;
+      usedModel = g.usedModel;
+    } else {
+      const r = await fetchFn(cleanBase(base) + '/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${k}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: usedModel, max_tokens: 3500, temperature: 0.55, messages: [{ role: 'user', content: promptText }] }),
+      });
+      if (!r.ok) throw new Error(formatHttpError(r.status, usedModel, await r.text().catch(() => '')));
+      const j = await r.json();
+      rawText = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+    }
+    const o = extractJson(rawText);
+    const list = Array.isArray(o && o.variants) ? o.variants : (Array.isArray(o) ? o : []);
+    if (!list.length) throw new Error('批量裂变返回格式异常，请重试');
+    return {
+      usedModel,
+      variants: list.slice(0, n).map((v, idx) => ({
+        id: `var_${Date.now()}_${idx}`,
+        title: String(v.title || `${title || '爆款'} 变体 ${idx + 1}`).trim(),
+        angle: String(v.angle || '').trim(),
+        cnPrompt: String(v.cn_prompt || v.cnPrompt || '').trim(),
+        enPrompt: String(v.en_prompt || v.enPrompt || '').trim(),
+        qcCriteria: String(v.qc_criteria || v.qcCriteria || qcCriteria || '').trim(),
+      })).filter((v) => v.enPrompt || v.cnPrompt),
+    };
+  });
+}
+
+module.exports = { PROVIDERS, detect, parseKeyList, clearKeyCooldowns, fetchModels, pickModel, resolve, storyboard, directFromAssets, demoDirectFromAssets, parseStoryboard, visualQcCheck, testVisualKey, nativeCaptainChat, reversePromptFromMedia, fissionReversePrompts, locateUiElementByVision, rewritePromptForRevision, alignSubtitlesWithAudio, formatHttpError };

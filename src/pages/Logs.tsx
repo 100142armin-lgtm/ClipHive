@@ -60,6 +60,24 @@ export default function Logs() {
     setTimeout(() => setTip(''), 2500);
   };
 
+  const copyDiagnostics = async () => {
+    const report = await window.hive.buildDiagnostics();
+    await window.hive.copy(report);
+    setTip('🩺 已复制脱敏诊断报告（已自动打码隐藏所有 Key/邮箱/用户名，可直接发给团队长或技术支持排查）');
+    setTimeout(() => setTip(''), 4000);
+  };
+
+  const syncRules = async () => {
+    setTip('🔄 正在从云端同步最新抗改版平台规则…');
+    try {
+      const r = await window.hive.syncSelectors();
+      setTip(r.ok ? `✅ 平台抗改版规则已热更新（${r.updatedAt || '最新'}），无需重装软件！` : `⚠️ 云端同步暂未成功（${r.error || '网络异常'}），继续使用内置规则`);
+    } catch {
+      setTip('⚠️ 规则热更新失败，继续使用内置规则');
+    }
+    setTimeout(() => setTip(''), 4000);
+  };
+
   const clearAll = async () => {
     await window.hive.logsClear();
     setEntries([]);
@@ -72,6 +90,8 @@ export default function Logs() {
       <div className="row" style={{ justifyContent: 'space-between', marginBottom: '.8rem' }}>
         <h2 style={{ margin: 0 }}>运行日志 <span className="muted">（每一步都在干什么，全程大白话实时直播）</span></h2>
         <div className="row">
+          <button className="btn ghost sm" title="拉取最新云端按钮规则，无需重装软件应对平台微调" onClick={syncRules}>🔄 热更平台规则</button>
+          <button className="btn ghost sm" title="一键汇总系统版本、兵力状态与最近报错（自动脱敏隐藏所有 Key/邮箱）" onClick={copyDiagnostics}>🩺 复制脱敏诊断包</button>
           <button className="btn ghost sm" onClick={() => window.hive.logsOpenDir()}>📂 打开日志文件夹</button>
           <button className="btn ghost sm" onClick={copyAll}>📋 复制日志</button>
           <button className="btn ghost sm" onClick={clearAll}>🗑️ 清空列表</button>

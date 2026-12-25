@@ -319,6 +319,19 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
             />
             <span>🤖 通过自动放行</span>
           </label>
+          <label className="toggle-pill" title="积分预算安全阀：单镜头被 AI 质检打回时最多自动重拍几次，超限立刻止损留在质检台转人工（设为 0 则绝不自动重拍）">
+            <span>🛡️ 自动返工上限</span>
+            <select
+              value={s.settings.maxVisualRetries ?? 2}
+              style={{ width: 'auto', padding: '.1rem .3rem', fontSize: '.78rem', border: 'none', background: 'transparent', fontWeight: 700, cursor: 'pointer' }}
+              onChange={(e) => window.hive.setSettings({ maxVisualRetries: Number(e.target.value) })}
+            >
+              <option value={0}>0次(仅人工)</option>
+              <option value={1}>1次(省点数)</option>
+              <option value={2}>2次(默认)</option>
+              <option value={3}>3次</option>
+            </select>
+          </label>
           <label className={`toggle-pill ${s.settings.autoUploadCloud !== false ? 'on' : ''}`} title="开启后：全部分镜合成完整成片时自动上传谷歌云盘；关闭则仅保存在本地文件夹，随时可去交付中心手动上传">
             <input
               type="checkbox"
@@ -326,6 +339,26 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
               onChange={(e) => window.hive.setSettings({ autoUploadCloud: e.target.checked })}
             />
             <span>{s.settings.autoUploadCloud !== false ? '☁️ 成片自动上云' : '💾 仅存本地（不上云）'}</span>
+          </label>
+          <label className={`toggle-pill ${s.settings.trimBreath ? 'on' : ''}`} title="口播模式推荐：拼片前用内置 FFmpeg 零成本自动裁掉每段头尾超过 0.3s 的空白气口（保留 0.08s 自然呼吸，且带 SHA-256 缓存加速）">
+            <input
+              type="checkbox"
+              checked={!!s.settings.trimBreath}
+              onChange={(e) => window.hive.setSettings({ trimBreath: e.target.checked })}
+            />
+            <span>✂️ 拼片去气口</span>
+          </label>
+          <label className={`toggle-pill ${s.settings.subtitleMode && s.settings.subtitleMode !== 'off' ? 'on' : ''}`} title="口播自动配字幕：复用已配 Gemini Key 用原文定稿台词强制对齐音轨时间轴；选「双备份」会同时保留干净原片、硬烧录字幕版和 .srt 文件">
+            <span>📝 字幕</span>
+            <select
+              value={s.settings.subtitleMode || 'off'}
+              style={{ width: 'auto', padding: '.1rem .35rem', fontSize: '.78rem', border: 'none', background: 'transparent', fontWeight: 700, cursor: 'pointer' }}
+              onChange={(e) => window.hive.setSettings({ subtitleMode: e.target.value as 'off' | 'srt' | 'dual' })}
+            >
+              <option value="off">关闭</option>
+              <option value="srt">仅导出 .srt</option>
+              <option value="dual">双备份(原片+烧录+.srt)</option>
+            </select>
           </label>
         </div>
         <div className="row" style={{ gap: '.45rem' }}>

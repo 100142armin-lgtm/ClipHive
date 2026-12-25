@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const call = (n) => (...a) => ipcRenderer.invoke(n, ...a);
 contextBridge.exposeInMainWorld('hive', {
-  state: call('state'), platforms: call('platforms'), setPaused: call('engine:setPaused'),
+  state: call('state'), platforms: call('platforms'), motionPresets: call('motion:list'), saveCustomMotionPresets: call('motion:saveCustom'), setPaused: call('engine:setPaused'),
   addAccount: call('account:add'), addAccountsBulk: call('account:addBulk'), updateAccount: call('account:update'), removeAccount: call('account:remove'), cloneGoogleAccount: call('account:cloneGoogle'),
   loginAccount: call('account:login'), markLoggedIn: call('account:markLoggedIn'), clearCooldown: call('account:clearCooldown'), workerScreenshot: call('worker:screenshot'), getTotp: call('account:totp'),
   checkQuota: call('account:checkQuota'), checkAllQuotas: call('account:checkAllQuotas'), refreshPairCode: call('api:refreshPairCode'),
@@ -14,7 +14,8 @@ contextBridge.exposeInMainWorld('hive', {
   appInfo: call('app:info'), checkUpdate: call('update:check'), downloadUpdate: call('update:download'), installUpdate: call('update:install'),
   getLlmKey: call('llm:getKey'), clearLlm: call('llm:clear'), copy: call('clipboard'),
   removeProject: call('projects:remove'), clearProjects: call('projects:clear'), exportProjects: call('export'),
-  commanderBriefing: call('commander:briefing'), commanderParse: call('commander:parse'), commanderExecute: call('commander:execute'), commanderNativeChat: call('commander:nativeChat'), commanderPickLocalMedia: call('commander:pickLocalMedia'), commanderPickReverseMedia: call('commander:pickReverseMedia'), commanderReversePrompt: call('commander:reversePrompt'), reverseEngineStatus: call('commander:reverseEngineStatus'), installReverseEngine: call('commander:installReverseEngine'),
+  commanderBriefing: call('commander:briefing'), commanderParse: call('commander:parse'), commanderExecute: call('commander:execute'), commanderNativeChat: call('commander:nativeChat'), commanderPickLocalMedia: call('commander:pickLocalMedia'), commanderPickReverseMedia: call('commander:pickReverseMedia'), commanderReversePrompt: call('commander:reversePrompt'), commanderFissionPrompts: call('commander:fissionPrompts'), reverseEngineStatus: call('commander:reverseEngineStatus'), installReverseEngine: call('commander:installReverseEngine'),
+  exportTeamTemplate: call('template:export'), importTeamTemplate: call('template:import'), buildDiagnostics: call('diagnostics:build'), syncSelectors: call('selectors:sync'),
   pickCloudFolder: call('cloud:pickFolder'), syncCloud: call('cloud:sync'),
   gdrivePickJson: call('gdrive:pickJson'), gdriveAuth: call('gdrive:auth'), gdriveSetFolder: call('gdrive:setFolder'), gdriveClear: call('gdrive:clear'), gdriveTest: call('gdrive:test'), gdriveUploadLocal: call('gdrive:uploadLocal'),
   pickLocalVideos: call('delivery:pickLocalVideos'), mergeVideos: call('delivery:mergeVideos'),

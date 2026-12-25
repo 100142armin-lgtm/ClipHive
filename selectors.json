@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-25",
+  "flow": {
+    "accountDetailSelectors": [
+      "button[aria-label*=\"帳戶詳細資料\"]",
+      "button[aria-label*=\"账户详细信息\"]",
+      "button[aria-label*=\"Account details\" i]",
+      "flow-header-user-icon div.header-user-button[role=\"button\"]",
+      "flow-header-user-icon button",
+      "flow-header-user-icon [role=\"button\"]",
+      "flow-header-user-icon"
+    ],
+    "creditsCount": "flow-account-panel span.credits-count, .credits-row span.credits-count",
+    "refreshLabel": "flow-account-panel span.refresh-daily-label, .credits-row span.refresh-daily-label",
+    "tierBadge": "flow-account-panel span.account-badge",
+    "promptEditor": "flow-base-prompt-box div.ProseMirror[contenteditable=\"true\"]",
+    "generateBtn": "flow-generate-icon-button button.generate-icon-button[type=\"submit\"], button.generate-icon-button[type=\"submit\"]",
+    "settingsBtn": "button.settings-trigger-button",
+    "newProjectBtn": "button.projects-grid-new-project-button"
+  },
+  "vids": {
+    "railBtn": "#content-library-rail-video-generation-element",
+    "sidePanel": ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogensidebarWideSideSheet",
+    "promptBox": "div[contenteditable=\"true\"].promptTextAreaPromptRichTextInputInternal",
+    "settingsBtn": "button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonGenerationSettingsButton",
+    "settingsDialog": ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonMenu",
+    "quotaBtn": "button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonQuotaInfoIconButton",
+    "settingsLabelRegex": "生成設定|生成设置|generation\\s*settings|video\\s*settings|影片設定|视频设置|設定|设置|settings|選項|选项|tune",
+    "quotaLabelRegex": "(?:還剩|还剩|剩余|剩餘)\\s*\\d+\\s*秒|\\d+\\s*(?:seconds?|secs?|s)\\s*(?:left|remaining)"
+  },
+  "muse": {
+    "settingsLabels": ["Settings", "More", "设置", "設定", "更多", "Account", "账号"],
+    "usageLabels": ["Settings", "Usage", "设置", "設定", "使用情况", "用量"]
+  }
+}

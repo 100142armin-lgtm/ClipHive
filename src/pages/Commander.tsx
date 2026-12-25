@@ -1,5 +1,5 @@
 ﻿import React, { useEffect, useRef, useState } from 'react';
-import type { AppState, LogEntry, Platform } from '../types';
+import type { AppState, LogEntry, MotionPreset, Platform } from '../types';
 import NativeCaptainPane, { type NativeCaptainHandle } from '../components/NativeCaptainPane';
 
 type BossPreset = { id: string; name: string; url: string; badge: string };
@@ -16,6 +16,11 @@ type WebviewEl = HTMLElement & {
   insertText: (text: string) => Promise<void>;
   focus: () => void;
   reload: () => void;
+  reloadIgnoringCache?: () => void;
+  goBack?: () => void;
+  goForward?: () => void;
+  canGoBack?: () => boolean;
+  canGoForward?: () => boolean;
   loadURL: (url: string) => void;
   getURL: () => string;
 };
@@ -198,6 +203,7 @@ export default function Commander({
   const [sideTab, setSideTab] = useState<'radar' | 'comm'>('radar');
   const [unreadComm, setUnreadComm] = useState<number>(0);
   const [showAuto, setShowAuto] = useState<boolean>(false);
+  const [motionList, setMotionList] = useState<MotionPreset[]>([]);
   const [collapsed, setCollapsed] = useState<boolean>(false);
   const [peek, setPeek] = useState<{ accountId: string; email: string; platName: string; dataUrl?: string; url?: string; reason?: string; loading?: boolean; capturedAt?: number } | null>(null);
   const webviewRef = useRef<WebviewEl | null>(null);
@@ -213,6 +219,9 @@ export default function Commander({
   if (activeBoss.url) lastWebBossRef.current = activeBoss;
 
   useEffect(() => { sideTabRef.current = sideTab; if (sideTab === 'comm') setUnreadComm(0); }, [sideTab]);
+  useEffect(() => {
+    window.hive.motionPresets().then(setMotionList).catch(() => {});
+  }, [s.settings.customMotionPresets]);
   useEffect(() => {
     autoEscalateRef.current = s.settings.autoEscalateAlerts !== false;
   }, [s.settings.autoEscalateAlerts]);
@@ -516,6 +525,49 @@ export default function Commander({
                 })}
               </div>
 
+              {/* 运镜预设胶囊（选定后自动同步给队长、补进视频英文提示词并写入 AI 审片验收标准） */}
+              {(() => {
+                const curMotion = motionList.find((m) => m.id === (s.settings.motionPreset || ''));
+                const groups = Array.from(new Set(motionList.map((m) => m.group)));
+                return (
+                  <div className="row" style={{ gap: '.35rem', flexWrap: 'nowrap' }}>
+                    <select
+                      aria-label="运镜预设"
+                      value={s.settings.motionPreset || ''}
+                      title={curMotion ? `${curMotion.name}：${curMotion.cn || curMotion.qc}\n英文词：${curMotion.en}` : '选定实战运镜预设，自动同步给队长与 AI 审片官（可在设置中自定义）'}
+                      style={{
+                        flex: 1,
+                        padding: '.3rem .48rem',
+                        fontSize: '.76rem',
+                        borderRadius: '.52rem',
+                        borderColor: curMotion ? 'var(--accent)' : undefined,
+                        background: curMotion ? 'color-mix(in srgb, var(--accent) 10%, var(--surface))' : undefined,
+                        fontWeight: curMotion ? 700 : 500,
+                      }}
+                      onChange={async (e) => {
+                        const val = e.target.value;
+                        await window.hive.setSettings({ motionPreset: val });
+                        const picked = motionList.find((m) => m.id === val);
+                        const txt = picked
+                          ? `🎥 已启用运镜预设「${picked.name}」（自动同步队长 + 写入视频提示词与 AI 审片标准）`
+                          : '🎥 已切回「自由运镜」（由队长根据剧情自行发挥）';
+                        setMsg(txt);
+                        window.hive.logsAdd('info', 'system', txt).catch(() => {});
+                      }}
+                    >
+                      <option value="">🎥 运镜预设：自由发挥（默认）</option>
+                      {groups.map((g) => (
+                        <optgroup key={g} label={`── ${g} ──`}>
+                          {motionList.filter((m) => m.group === g).map((m) => (
+                            <option key={m.id} value={m.id}>{m.name}</option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })()}
+
               {/* 折叠式自动化托管策略 + 表格快捷入口 */}
               <div className="row" style={{ gap: '.35rem', flexWrap: 'nowrap' }}>
                 <button className="cmd-auto-trigger" style={{ flex: 1 }} onClick={() => setShowAuto(!showAuto)}>
@@ -533,7 +585,7 @@ export default function Commander({
                 <div className="cmd-auto-drawer">
                   <label><input type="checkbox" checked={autoWatch} onChange={(e) => setAutoWatch(e.target.checked)} /> 自动监听回复</label>
                   <label><input type="checkbox" checked={!!s.settings.autoExecCommander} onChange={(e) => window.hive.setSettings({ autoExecCommander: e.target.checked })} /> 指令自动执行</label>
-                  <label><input type="checkbox" checked={s.settings.autoReportCommander !== false} onChange={(e) => window.hive.setSettings({ autoReportCommander: e.target.checked })} /> 完活自动回传</label>
+                  <label title="成片合成后自动向队长汇报进度（并非上传谷歌云盘；是否自动上云请在「质检台」或「交付中心」设置）"><input type="checkbox" checked={s.settings.autoReportCommander !== false} onChange={(e) => window.hive.setSettings({ autoReportCommander: e.target.checked })} /> 自动向队长汇报</label>
                   <label><input type="checkbox" checked={s.settings.autoEscalateAlerts !== false} onChange={(e) => window.hive.setSettings({ autoEscalateAlerts: e.target.checked })} /> 异常自动上报</label>
                 </div>
               )}
@@ -724,7 +776,19 @@ export default function Commander({
           </div>
           <div className="spacer" />
           {!isNative && (
-            <>
+            <div className="row" style={{ gap: '.3rem', flexWrap: 'nowrap', flex: '0 1 auto', minWidth: 0 }}>
+              <button
+                className="btn ghost sm"
+                style={{ padding: '.26rem .46rem', flexShrink: 0 }}
+                title="后退"
+                onClick={() => { if (webviewRef.current?.canGoBack?.()) webviewRef.current.goBack?.(); }}
+              >←</button>
+              <button
+                className="btn ghost sm"
+                style={{ padding: '.26rem .46rem', flexShrink: 0 }}
+                title="前进"
+                onClick={() => { if (webviewRef.current?.canGoForward?.()) webviewRef.current.goForward?.(); }}
+              >→</button>
               <input
                 value={customUrl}
                 onChange={(e) => setCustomUrl(e.target.value)}
@@ -733,11 +797,27 @@ export default function Commander({
                     webviewRef.current?.loadURL(customUrl.trim());
                   }
                 }}
-                placeholder="或输入自定义 AI 网址后按回车…"
-                style={{ width: '15rem', padding: '.3rem .6rem', fontSize: '.82rem' }}
+                placeholder="输入自定义 AI 网址按回车…"
+                style={{ flex: '0 1 12.5rem', minWidth: '6.5rem', width: '11rem', padding: '.28rem .55rem', fontSize: '.8rem' }}
               />
-              <button className="btn ghost sm" onClick={() => webviewRef.current?.reload()}>刷新</button>
-            </>
+              <button
+                className="btn ghost sm"
+                style={{ padding: '.26rem .55rem', whiteSpace: 'nowrap', flexShrink: 0 }}
+                title="刷新当前网页（也可右键菜单刷新或按 F5）"
+                onClick={() => webviewRef.current?.reload()}
+              >↻ 刷新</button>
+              <button
+                className="btn ghost sm"
+                style={{ padding: '.26rem .5rem', whiteSpace: 'nowrap', flexShrink: 0 }}
+                title="强制清缓存刷新（网页白屏或卡死时急救）"
+                onClick={() => {
+                  const wv = webviewRef.current;
+                  if (!wv) return;
+                  if (typeof wv.reloadIgnoringCache === 'function') wv.reloadIgnoringCache();
+                  else wv.reload();
+                }}
+              >⚡ 强刷</button>
+            </div>
           )}
         </div>
 
