@@ -280,6 +280,20 @@ async function checkVideoMotion(file, durationSec, { minDiff = 0.8, ffmpegBin = 
   return { ok: !isStatic, isStatic, diff };
 }
 
+/** FFmpeg 截取视频第 0.05s 高清首帧（专供 AI 视觉审片精准捕捉 0.01s 领口/人脸闪现穿帮） */
+function extractStartFrame(videoFile, outImage, ffmpegBin = 'ffmpeg') {
+  return new Promise((resolve) => {
+    try {
+      fs.mkdirSync(path.dirname(outImage), { recursive: true });
+      const p = spawn(resolveFfmpeg(ffmpegBin), ['-y', '-ss', '0.05', '-i', videoFile, '-vframes', '1', '-q:v', '2', outImage], { windowsHide: true });
+      p.on('error', () => resolve(''));
+      p.on('close', (c) => resolve(c === 0 && fs.existsSync(outImage) && fs.statSync(outImage).size > 2000 ? outImage : ''));
+    } catch {
+      resolve('');
+    }
+  });
+}
+
 /** FFmpeg 截取视频最后一帧高清尾帧（供下一段尾帧续写使用） */
 function extractTailFrame(videoFile, outImage, ffmpegBin = 'ffmpeg') {
   return new Promise((resolve, reject) => {
@@ -432,11 +446,12 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, al
             try { fs.unlinkSync(res.file); } catch { /* ignore */ }
             return { ok: false, code: 'ERROR', message: `检测到静止假动画（画面几乎未动，变化量 ${motion.diff}），已自动丢弃重拍`, pageSnapshot: await capturePageSnapshot(win) };
           }
-          // 零成本并行生成：2x2 人物四宫格对比图 + 360p 6fps 极速审片小视频（供后台异步 Gemini 原生看完整视频防穿帮，不阻塞队员！）
+          // 零成本并行生成：2x2 人物四宫格对比图 + 360p 6fps 极速审片小视频 + 0.05s 高清首帧截图（精准抓 0.01s 领口/五官穿帮）
           const ts = Date.now();
           const gridOut = path.join(dataDir, 'assets', `${shot.id}_grid_${ts}.jpg`);
           const qcVidOut = path.join(dataDir, 'assets', `${shot.id}_qcvid_${ts}.mp4`);
-          const [gridFile, qcVideoFile] = await Promise.all([
+          const startOut = path.join(dataDir, 'assets', `${shot.id}_start_${ts}.jpg`);
+          const [gridFile, qcVideoFile, startFrameFile] = await Promise.all([
             buildComparisonGrid({
               anchorImage: shot.anchorImage || shot.sourceImage || '',
               videoFile: res.file,
@@ -444,9 +459,11 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, al
               outImage: gridOut,
             }),
             buildQcVideoPreview({ videoFile: res.file, outVideo: qcVidOut }),
+            extractStartFrame(res.file, startOut),
           ]);
           res.qcGridFile = gridFile;
           res.qcVideoFile = qcVideoFile;
+          res.qcStartFrameFile = startFrameFile;
         }
       }
       if (res.ok && stage === 'video' && res.file && !res.tailFrameFile) {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AppState } from '../types';
+import { formatDuration, getProjectTimingSummary } from '../utils/time';
 
 type Prog = { active: boolean; fileIndex?: number; totalFiles?: number; fileName?: string; filePercent?: number; overallPercent?: number; speedMBs?: number; etaSec?: number | null };
 type Cache = { totalFiles: number; totalMB: number; cleanableFiles: number; cleanableMB: number; dataDir?: string };
@@ -301,6 +302,15 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
                 {p.platform === 'merge' && <span className="tag t-running">✂️ 合并长片</span>}
                 {pickedIdx >= 0 && <span className="tag t-approved">第 {pickedIdx + 1} 段</span>}
                 <b style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={p.title}>{p.title}</b>
+                {(() => {
+                  const pt = getProjectTimingSummary(p);
+                  if (!pt.totalMs && !pt.composeMs) return null;
+                  return (
+                    <span className="muted" style={{ fontSize: '.74rem', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }} title={pt.range ? `本机时间 ${pt.range}` : undefined}>
+                      ⏱ {pt.totalMs ? `全程 ${formatDuration(pt.totalMs)}` : ''}{pt.composeMs ? `${pt.totalMs ? ' · ' : ''}拼片 ${formatDuration(pt.composeMs)}` : ''}
+                    </span>
+                  );
+                })()}
               </div>
               {p.cloudError && <span className="bad-t" style={{ fontSize: '.82rem' }}>{p.cloudError}</span>}
             </div>

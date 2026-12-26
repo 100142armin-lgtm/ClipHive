@@ -1,8 +1,10 @@
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { MuseWebPage } = require('./museWebPage');
 const selectorMgr = require('../selectorManager');
 const visionLocator = require('../visionLocator');
+const ffmpegMgr = require('../ffmpegManager');
 
 // Google Vids (https://vids.new -> docs.google.com/videos/.../edit) 真实网页适配器
 // 基于实测 Wiz GM3 DOM 选择器：
@@ -414,8 +416,60 @@ async function configureGenerationSettings(page, aspectRatio = '9:16', durationS
   await sleep(300);
 }
 
-/** 上传本地首帧图片到 Google Vids（支持 FileChooser 静默注入 + 弹窗「上傳」按钮 + 隐藏 input[type="file"] 三重兜底） */
+/** 检测文件头部真实魔数是否为 Google Vids 稳定支持的标准 JPEG / PNG（拦截伪装成 .png/.jpg 的 WebP 字节流） */
+function isStandardJpegOrPng(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return false;
+    const ext = path.extname(filePath).toLowerCase();
+    if (!['.jpg', '.jpeg', '.png'].includes(ext)) return false;
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(12);
+    const n = fs.readSync(fd, buf, 0, 12, 0);
+    fs.closeSync(fd);
+    if (n < 8) return false;
+    const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+      && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+    return isJpeg || isPng;
+  } catch {
+    return false;
+  }
+}
+
+/** 传图给 Google Vids 前自动把 .webp / 伪装后缀图片转为标准 .jpg，杜绝 Vids 报「無效或系統不支援」 */
+function normalizeVidsImage(imagePath) {
+  if (!imagePath || !fs.existsSync(imagePath)) return imagePath;
+  if (isStandardJpegOrPng(imagePath)) return imagePath;
+  const parsed = path.parse(imagePath);
+  const outJpg = path.join(parsed.dir, `${parsed.name}_vids.jpg`);
+  // 1. 优先用 Electron nativeImage 毫秒级转标准 JPEG
+  try {
+    const electron = require('electron');
+    if (electron && electron.nativeImage && typeof electron.nativeImage.createFromPath === 'function') {
+      const img = electron.nativeImage.createFromPath(imagePath);
+      if (img && !img.isEmpty()) {
+        const jpg = img.toJPEG(94);
+        if (jpg && jpg.length > 500) {
+          fs.writeFileSync(outJpg, jpg);
+          return outJpg;
+        }
+      }
+    }
+  } catch { /* fallback to ffmpeg */ }
+  // 2. 备选 FFmpeg 转标准 JPEG（兼容 WebP / AVIF / 任意图片流）
+  try {
+    const ff = ffmpegMgr.getFfmpegBin();
+    const r = spawnSync(ff, ['-y', '-i', imagePath, '-frames:v', '1', '-q:v', '2', outJpg], { windowsHide: true, timeout: 15000 });
+    if (r.status === 0 && fs.existsSync(outJpg) && fs.statSync(outJpg).size > 500) {
+      return outJpg;
+    }
+  } catch { /* fallback to original */ }
+  return imagePath;
+}
+
+/** 上传本地首帧图片到 Google Vids（上传前自动转标准 JPG；支持 FileChooser 静默注入 + 弹窗「上傳」按钮 + 隐藏 input[type="file"] 三重兜底） */
 async function uploadReferenceImage(page, imagePath) {
+  const uploadPath = normalizeVidsImage(imagePath);
   const trigPt = await page.eval(`(() => {
     const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)}) || document;
     const b = panel.querySelector(${JSON.stringify(SEL.uploadTrigger)})
@@ -431,7 +485,7 @@ async function uploadReferenceImage(page, imagePath) {
   if (!trigPt) throw new Error('未找到 Google Vids「加入圖片/素材」按钮');
 
   // 路径 1：部分版本点击触发按钮即直接弹系统文件选择器，先用 CDP FileChooser 拦截 1.5 秒
-  let injected = await page.uploadViaFileChooser(() => page.clickAt(trigPt.x, trigPt.y), [imagePath], 1500);
+  let injected = await page.uploadViaFileChooser(() => page.clickAt(trigPt.x, trigPt.y), [uploadPath], 1500);
 
   // 路径 2：弹出二级菜单（「上傳 / 從電腦上傳 / Upload」）时，用 CDP FileChooser 静默点「上傳」按钮
   if (!injected) {
@@ -476,9 +530,9 @@ async function uploadReferenceImage(page, imagePath) {
     }
 
     if (markedInput) {
-      injected = await page.setFiles(`[${SEL.uploadMark}="1"]`, [imagePath]);
+      injected = await page.setFiles(`[${SEL.uploadMark}="1"]`, [uploadPath]);
     } else if (localBtnPt) {
-      injected = await page.uploadViaFileChooser(() => page.clickAt(localBtnPt.x, localBtnPt.y), [imagePath], 6000);
+      injected = await page.uploadViaFileChooser(() => page.clickAt(localBtnPt.x, localBtnPt.y), [uploadPath], 6000);
       if (!injected) {
         // 点击「上傳」后可能延迟挂载了 input[type="file"]，兜底再扫一次 DOM
         await sleep(500);
@@ -490,25 +544,30 @@ async function uploadReferenceImage(page, imagePath) {
           inp.setAttribute('${SEL.uploadMark}', '1');
           return true;
         })()`).catch(() => false);
-        if (lateMark) injected = await page.setFiles(`[${SEL.uploadMark}="1"]`, [imagePath]);
+        if (lateMark) injected = await page.setFiles(`[${SEL.uploadMark}="1"]`, [uploadPath]);
       }
     }
   }
   if (!injected) throw new Error('未找到 Google Vids 本地图片上传控件');
 
-  // 等待缩略图出现在输入区内
+  // 等待缩略图出现在输入区内（同时监听 Vids 的「無效或系統不支援」拒图提示，立即精准报错）
   const confirmEnd = Date.now() + 20000;
   while (Date.now() < confirmEnd) {
     await sleep(500);
-    const attached = await page.eval(`(() => {
+    const st = await page.eval(`(() => {
+      const bodyTxt = (document.body ? document.body.innerText : '').slice(0, 6000);
+      const rejected = /(?:無效或系統不支援|无效或系统不支持|請試試其他圖片|请试试其他图片|invalid\\s+or\\s+unsupported|try\\s+another\\s+image|unsupported\\s+(?:file|image))/i.test(bodyTxt);
+      if (rejected) return { rejected: true };
       const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)});
-      if (!panel) return false;
-      // 出现移除素材按钮或预览缩略图即说明上传完成
+      if (!panel) return { attached: false };
       const hasRemove = Array.from(panel.querySelectorAll('button')).some((b) => /移除|刪除|删除|remove|delete/i.test(b.getAttribute('aria-label') || ''));
       const imgs = Array.from(panel.querySelectorAll('img')).filter((i) => i.getBoundingClientRect().width > 24 && (i.src.startsWith('blob:') || i.src.startsWith('data:') || i.src.includes('googleusercontent')));
-      return hasRemove || imgs.length > 0;
-    })()`).catch(() => false);
-    if (attached) return true;
+      return { attached: hasRemove || imgs.length > 0 };
+    })()`).catch(() => ({ attached: false }));
+    if (st && st.rejected) {
+      throw new Error('Google Vids 拒绝了该参考图（格式不支持或图片异常，已尝试自动转码仍被拒，请更换清晰的 JPG/PNG 原图）');
+    }
+    if (st && st.attached) return true;
   }
   return true;
 }
@@ -722,12 +781,24 @@ async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:1
     const snap = await page.eval(`((base) => {
       const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)});
       if (!panel) return { err: '', newVid: null, loading: false };
-      const txt = panel.innerText || '';
-      if (/額度已滿|额度已满|已達上限|已达上限|quota exceeded|limit reached|out of|還剩\s*0\s*秒|还剩\s*0\s*秒/i.test(txt)) {
+      // 精准剔除提示词输入框自身文字与常驻免责声明（防止英文提示词里出现 "safety" / "policy" 或页脚 "可能會出錯" 误报失败！）
+      const editorTexts = Array.from(panel.querySelectorAll('textarea, input, [contenteditable="true"], [role="textbox"]'))
+        .map((el) => (el.value !== undefined ? String(el.value || '') : String(el.innerText || '')).trim())
+        .filter((s) => s.length >= 6);
+      const rawLines = (panel.innerText || '').split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+      const uiLines = rawLines.filter((line) => {
+        if (/Gemini\\s*版\\s*Workspace\\s*可能會出錯|Gemini\\s*in\\s*Workspace\\s*can\\s*make\\s*mistakes|可能會出錯，請查核|請查核重要資訊/i.test(line)) return false;
+        if (editorTexts.some((et) => et.includes(line) || (line.length > 24 && et.includes(line.slice(0, 24))))) return false;
+        return true;
+      });
+      const txt = uiLines.join('\\n');
+      if (/額度已滿|额度已满|已達上限|已达上限|quota exceeded|limit reached|out of|還剩\\s*0\\s*秒|还剩\\s*0\\s*秒/i.test(txt)) {
         return { quotaExhausted: true };
       }
-      if (/無法生成|无法生成|違反|违反|政策|policy|violat|safety|something went wrong|發生錯誤|发生错误|unable to generate/i.test(txt)) {
-        return { refused: txt.slice(0, 160) };
+      const errRe = /無法生成|无法生成|無法建立|无法创建|違反|违反|政策|policy|violat|safety|something went wrong|發生錯誤|发生错误|unable to generate|can't generate|cannot generate|無效|无效|不支援|不支持/i;
+      const matchedErr = uiLines.filter((line) => errRe.test(line));
+      if (matchedErr.length) {
+        return { refused: matchedErr.join(' | ').slice(0, 220) };
       }
       const btn = panel.querySelector(${JSON.stringify(SEL.generateBtn)});
       const loading = !!panel.querySelector('[role="progressbar"], [aria-busy="true"], .docs-material-spinner, mat-progress-spinner')
@@ -797,6 +868,8 @@ module.exports = {
   platform: 'vids',
   SEL,
   parseVidsQuotaLabel,
+  isStandardJpegOrPng,
+  normalizeVidsImage,
   checkSession,
   readQuota,
   generate,

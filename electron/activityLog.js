@@ -15,7 +15,14 @@ function humanizeError(raw) {
     [/静止假动画|画面几乎未动/i, '平台生成的视频整段画面几乎没动（静止假动画），软件已自动丢弃并放回队列重拍'],
     [/头像加载动画/i, '拦截到平台自带的加载小动画，已自动丢弃并重拍'],
     [/未产出媒体|没有产出|no media/i, '平台只回了一段文字，没有给出视频，已放回队列重新做'],
-    [/拒绝生成|policy|guideline|违规/i, '平台认为提示词内容不合规，拒绝生成；建议改一下文案描述或退回时写清楚要求'],
+    [/拒绝生成|policy|guideline|违规|違反|條款|条款|安全审核拦截/i, (() => {
+      // 保留具体平台原话与触发原因，不再笼统一句“内容不合规”吞掉细节
+      if (/平台原话|疑似触发|图片风控|安全审核拦截/.test(s)) {
+        return s.length > 260 ? s.slice(0, 260) + '…' : s;
+      }
+      const clean = s.replace(/\s+/g, ' ').slice(0, 140);
+      return `平台安全审核拦截（原话：${clean}）`;
+    })()],
     [/超时|timeout|timed out/i, '等了很久平台还没出结果（可能平台卡了或排队太长），已收回重新派单'],
     [/net::ERR_|ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed|network/i, '网络连不上，请检查 VPN / 代理是否正常'],
     [/HTTP 401|invalid_grant|unauthorized/i, '授权失效了，需要重新授权登录'],

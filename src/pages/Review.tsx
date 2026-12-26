@@ -1,5 +1,18 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import type { AppState, Project, Shot } from '../types';
+import { formatClockRange, formatDuration, formatLiveClock, getProjectTimingSummary, getShotTimingSummary } from '../utils/time';
+
+/** 独立秒表组件：仅自身每秒刷新，绝不触发父组件与 <video> 播放器重渲染 */
+function LiveElapsed({ since, prefix = '已耗时' }: { since?: number; prefix?: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!since) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [since]);
+  if (!since) return null;
+  return <span className="tag t-running" style={{ fontVariantNumeric: 'tabular-nums' }}>⏱ {prefix} {formatLiveClock(now - since)}</span>;
+}
 
 const fileUrl = (p: string) => 'file:///' + p.replace(/\\/g, '/');
 const isVideoFile = (p: string) => /\.(?:mp4|webm|mov)$/i.test(p || '');
@@ -110,14 +123,28 @@ function RejectNoteBox({ shotId }: { shotId: string }) {
   );
 }
 
+/** 计算单个分镜的最新活跃时间（通过时间 > 更新时间 > 最新版本产出时间 > 开跑时间 > 项目创建时间），用于最新置顶排序 */
+function shotSortTime(x: Shot, p: Project) {
+  const lastVerAt = x.versions.length ? (x.versions[x.versions.length - 1].at || 0) : 0;
+  const lastFbAt = x.feedback.length ? (x.feedback[x.feedback.length - 1].at || 0) : 0;
+  return Math.max(x.approvedAt || 0, x.updatedAt || 0, lastVerAt, lastFbAt, x.startedAt || 0, p.createdAt || 0);
+}
+
 function groupByProject(entries: { p: Project; x: Shot }[]) {
-  const map = new Map<string, { p: Project; shots: Shot[] }>();
+  const map = new Map<string, { p: Project; shots: Shot[]; latestAt: number }>();
   for (const { p, x } of entries) {
     let g = map.get(p.id);
-    if (!g) { g = { p, shots: [] }; map.set(p.id, g); }
+    if (!g) { g = { p, shots: [], latestAt: 0 }; map.set(p.id, g); }
     g.shots.push(x);
+    const t = shotSortTime(x, p);
+    if (t > g.latestAt) g.latestAt = t;
   }
-  return Array.from(map.values());
+  const groups = Array.from(map.values());
+  for (const g of groups) {
+    g.shots.sort((a, b) => (shotSortTime(b, g.p) - shotSortTime(a, g.p)) || (b.index - a.index));
+  }
+  groups.sort((a, b) => (b.latestAt - a.latestAt) || ((b.p.createdAt || 0) - (a.p.createdAt || 0)));
+  return groups;
 }
 
 export default function Review({ s, goSettings }: { s: AppState; goSettings?: () => void }) {
@@ -125,7 +152,9 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
   const [editing, setEditing] = useState<{ id: string; title: string; voiceover: string; videoPrompt: string; duration: string } | null>(null);
   const [viewTab, setViewTab] = useState<'all' | 'pending' | 'working' | 'approved'>('all');
   const items = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'review' || x.status === 'failed').map((x) => ({ p, x })));
-  const working = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'running' || (x.status === 'queued' && x.feedback.length > 0)).map((x) => ({ p, x })));
+  const working = s.projects
+    .flatMap((p) => p.shots.filter((x) => x.status === 'running' || (x.status === 'queued' && x.feedback.length > 0)).map((x) => ({ p, x })))
+    .sort((a, b) => (shotSortTime(b.x, b.p) - shotSortTime(a.x, a.p)) || (b.x.index - a.x.index));
   const approved = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'approved').map((x) => ({ p, x })));
   const accEmail = (id?: string | null) => s.accounts.find((a) => a.id === id)?.email || '';
 
@@ -151,12 +180,45 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
             <span className={`tag t-${x.status}`}>{x.status === 'failed' ? '失败' : x.status === 'review' ? '待质检' : '已通过'}</span>
             {x.versions.length > 1 && <span className="tag t-running">🆕 返工新版 v{x.versions.length}</span>}
             {qc?.status === 'checking' && <span className="tag t-running">🧠 AI 视觉审片中…</span>}
-            {qc?.status === 'pass' && <span className="tag t-approved" title={qc.reason}>✅ AI {qc.mode === 'video' ? '看片' : '看图'} {qc.score ?? '-'}/10</span>}
+            {qc?.status === 'checking' && qc.startedAt && <LiveElapsed since={qc.startedAt} prefix="审片" />}
+            {qc?.status === 'pass' && <span className="tag t-approved" title={qc.reason}>✅ AI {qc.mode === 'image' ? '看图' : qc.mode === 'video' ? '看片' : '看图'} {qc.score ?? '-'}/10</span>}
             {qc?.status === 'fail' && <span className="tag t-failed" title={qc.reason}>⚠️ AI 拦截 {qc.score ?? '-'}/10</span>}
             {qc?.status === 'error' && <span className="tag t-failed" title={qc.reason}>❌ 视觉Key异常（已拦截上云）</span>}
             {qc?.physicsOk === false && <span className="tag t-failed">🚫 物理/穿帮拦截</span>}
             {qc?.animated === false && <span className="tag t-failed">🚫 静止假动画</span>}
           </div>
+          {(() => {
+            const tm = getShotTimingSummary(x);
+            if (!tm.steps.length && !tm.totalMs) return null;
+            const chain = tm.steps.map((st) => `${st.label} ${formatDuration(st.ms)}`).join(' → ');
+            const tip = [
+              ...tm.steps.map((st) => `${st.label}：${formatDuration(st.ms)}${st.range ? ` (${st.range})` : ''}`),
+              tm.totalMs ? `全程：${formatDuration(tm.totalMs)}${tm.totalRange ? ` (${tm.totalRange})` : ''}` : '',
+            ].filter(Boolean).join('\n');
+            return (
+              <details style={{ marginTop: '.32rem' }}>
+                <summary
+                  style={{ cursor: 'pointer', fontSize: '.78rem', color: 'var(--muted)', display: 'inline-flex', alignItems: 'center', gap: '.35rem', flexWrap: 'wrap', listStyle: 'none' }}
+                  title={tip}
+                >
+                  <span style={{ padding: '.12rem .48rem', borderRadius: '99px', background: 'var(--bg)', border: '1px solid var(--line)', fontVariantNumeric: 'tabular-nums' }}>
+                    ⏱ {chain || `耗时 ${formatDuration(tm.totalMs)}`}{tm.steps.length > 1 && tm.totalMs ? ` · 合计 ${formatDuration(tm.totalMs)}` : ''}
+                  </span>
+                  {tm.totalRange && <span style={{ fontSize: '.74rem', opacity: .78 }}>({tm.totalRange})</span>}
+                </summary>
+                <div style={{ marginTop: '.3rem', padding: '.4rem .55rem', borderRadius: '.45rem', background: 'var(--bg)', border: '1px solid var(--line)', fontSize: '.77rem', color: 'var(--muted)', lineHeight: 1.6 }}>
+                  {tm.steps.map((st, idx) => (
+                    <div key={idx}>• {st.label}：<b>{formatDuration(st.ms)}</b>{st.range ? `（本机时间 ${st.range}）` : ''}</div>
+                  ))}
+                  {x.versions.length > 1 && (
+                    <div style={{ marginTop: '.22rem', borderTop: '1px dashed var(--line)', paddingTop: '.22rem' }}>
+                      历史版本耗时：{x.versions.map((v) => `v${v.v}(${v.platform} ${v.stage === 'image' ? '图' : '片'} ${formatDuration(v.durationMs) || '-'}${v.qcDurationMs ? `/审${formatDuration(v.qcDurationMs)}` : ''}${v.startedAt && v.at ? ` ${formatClockRange(v.startedAt, v.at)}` : ''})`).join(' · ')}
+                    </div>
+                  )}
+                </div>
+              </details>
+            );
+          })()}
           {qc?.reason && qc.status !== 'checking' && (
             <div style={{ marginTop: '.35rem', fontSize: '.84rem', color: (qc.status === 'fail' || qc.status === 'error') ? 'var(--bad)' : 'var(--ok)' }}>
               🧠 AI 质检结论：{qc.reason}
@@ -207,7 +269,11 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
               {x.feedback.length > 0 && ` · 已退回返工 ${x.feedback.length} 次（上次意见：${x.feedback[x.feedback.length - 1].comment}）`}
             </div>
           )}
-          {x.status === 'failed' && x.lastError && <div className="bad-t" style={{ marginTop: '.3rem' }}>{x.lastError}</div>}
+          {x.status === 'failed' && x.lastError && (
+            <div className="bad-t" style={{ marginTop: '.35rem', padding: '.4rem .55rem', borderRadius: '.45rem', background: 'color-mix(in srgb, var(--bad) 8%, var(--bg))', border: '1px solid color-mix(in srgb, var(--bad) 28%, var(--line))', fontSize: '.82rem', lineHeight: 1.55 }}>
+              🚨 {x.lastError}
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: '.55rem' }}>
@@ -216,6 +282,16 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
           )}
           {x.status === 'failed' && (
             <button className="btn" style={{ width: '100%' }} onClick={() => window.hive.retry(x.id)}>🔁 重新生成</button>
+          )}
+          {x.status === 'failed' && x.sourceImage && (x.policyBlockedOn || /安全审核|风控|違反|條款|policy/i.test(x.lastError || '')) && (
+            <button
+              className="btn ghost sm"
+              style={{ width: '100%', borderColor: 'var(--warn)', color: 'var(--warn)' }}
+              title="撤掉当前触发平台传图风控的首帧参考图，由 AI 自动脱敏并改走纯文生视频重拍"
+              onClick={() => window.hive.retryNoImage(x.id)}
+            >
+              🖼️ 去图纯文生重拍（绕过风控）
+            </button>
           )}
           <button
             className="btn ghost sm"
@@ -247,10 +323,19 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
               fontSize: '.86rem',
             }}
           >
-            <div className="row" style={{ gap: '.45rem' }}>
+            <div className="row" style={{ gap: '.45rem', flexWrap: 'wrap' }}>
               <strong>🎞️ {p.title}</strong>
               {plat && <span className="tag t-queued">🔒 池：{plat}</span>}
               <span className="muted">共 {p.shots.length} 镜头 · 已通过 {doneCnt}/{p.shots.length}</span>
+              {(() => {
+                const pt = getProjectTimingSummary(p);
+                if (!pt.totalMs && !pt.avgShotMs && !pt.composeMs) return null;
+                return (
+                  <span className="tag t-queued" style={{ fontVariantNumeric: 'tabular-nums' }} title={pt.range ? `本机时间 ${pt.range}` : undefined}>
+                    ⏱ {pt.totalMs ? `全程 ${formatDuration(pt.totalMs)}` : ''}{pt.avgShotMs ? `${pt.totalMs ? ' · ' : ''}均镜 ${formatDuration(pt.avgShotMs)}` : ''}{pt.composeMs ? ` · 拼片 ${formatDuration(pt.composeMs)}` : ''}
+                  </span>
+                );
+              })()}
             </div>
             <div className="row" style={{ gap: '.35rem' }}>
               {p.finalFile && p.finalFile !== 'composing' && (
@@ -386,7 +471,8 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
               <div key={x.id} className="row" style={{ padding: '.6rem 0', borderBottom: '1px solid var(--line)', justifyContent: 'space-between' }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <b>{p.title}</b> · 镜头 {x.index}{' '}
-                  <span className={`tag t-${x.status}`}>{x.status === 'running' ? '⚡ AI 正在重拍生成中…' : '⏳ 排队等待队员接单'}</span>
+                  <span className={`tag t-${x.status}`}>{x.status === 'running' ? '⚡ AI 正在重拍生成中…' : '⏳ 排队等待队员接单'}</span>{' '}
+                  {x.status === 'running' && x.startedAt && <LiveElapsed since={x.startedAt} />}
                   {who && <span className="muted" style={{ marginLeft: '.5rem' }}>执行队员：{who}</span>}
                   {lastFb && <div className="muted" style={{ marginTop: '.25rem' }}>📝 本次返工建议：{lastFb.comment}（当前已有 {x.versions.length} 个历史版本，完成后将出 v{x.versions.length + 1}）</div>}
                   {x.lastError && <div className="bad-t" style={{ marginTop: '.2rem', fontSize: '.85rem' }}>上次异常：{x.lastError}</div>}

@@ -560,3 +560,17 @@ tbody tr:hover { background: var(--surface); }
 .status-pill.st-warn { border-color: color-mix(in srgb, var(--warn) 65%, var(--line)); color: var(--warn); }
 .status-pill.st-warn .pulse-dot { background: var(--warn); }
 @keyframes hivePulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.78); } }
+
+/* ===== 启动门禁：用户协议 + VPN 温馨提示 ===== */
+.gate-mask { position: fixed; inset: 0; z-index: 9999; background: rgba(4, 8, 18, .82); backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; padding: 1.2rem; }
+.gate-card { width: min(46rem, 96vw); max-height: 92vh; display: flex; flex-direction: column; gap: .8rem; background: var(--card-solid); border: 1px solid var(--line); border-radius: 1rem; padding: 1.3rem 1.5rem; box-shadow: 0 24px 70px rgba(0, 0, 0, .55); }
+.gate-card.gate-small { width: min(30rem, 94vw); }
+.gate-title { margin: 0; font-size: 1.3rem; font-weight: 800; }
+.gate-lead { margin: 0; color: var(--muted); font-size: .9rem; line-height: 1.6; }
+.gate-scroll { overflow: auto; min-height: 8rem; max-height: 46vh; padding: .7rem .9rem; border: 1px solid var(--line); border-radius: .7rem; background: var(--surface); font-size: .88rem; line-height: 1.65; }
+.gate-scroll h4 { margin: .7rem 0 .25rem; font-size: .95rem; }
+.gate-scroll h4:first-child { margin-top: 0; }
+.gate-scroll p { margin: .25rem 0; }
+.gate-check { display: flex; align-items: center; gap: .55rem; margin: 0; font-weight: 600; cursor: pointer; }
+.gate-check input { width: auto; }
+.gate-actions { display: flex; gap: .6rem; justify-content: space-between; align-items: center; }

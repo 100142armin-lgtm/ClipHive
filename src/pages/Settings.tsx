@@ -26,6 +26,10 @@ export default function Settings({
   const [llmNote, setLlmNote] = useState('');
   const [testBusy, setTestBusy] = useState(false);
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [showCapBrain, setShowCapBrain] = useState(false);
+  const [capKey, setCapKey] = useState('');
+  const [capDet, setCapDet] = useState<Det | null>(null);
+  const [capNote, setCapNote] = useState('');
   const [mcpNote, setMcpNote] = useState('');
   const [api, setApi] = useState({ url: '', mcpUrl: '', token: '', pairCode: '' });
   const [appVer, setAppVer] = useState('1.0.0');
@@ -250,8 +254,70 @@ export default function Settings({
             <button className="btn sm" disabled={!det || !key} onClick={async () => { await window.hive.saveLlm({ provider: det!.name, base: det!.base, model: det!.model, key: key.trim() }); flashLlm(`✅ 已保存 ${keyCount || 1} 把 Key`); }}>💾 保存</button>
             <button className="btn ghost sm" disabled={testBusy || !key.trim()} onClick={runVisualTest}>{testBusy ? '⏳ 逐个测试中…' : (keyCount > 1 ? `🧪 逐个测试全部 ${keyCount} 把 Key` : '🧪 测试视觉审片 Key')}</button>
             <div className="spacer" />
+            <button className="btn ghost sm" onClick={() => setShowCapBrain(!showCapBrain)}>
+              {showCapBrain ? '收起队长大脑' : `🧠 队长独立大脑${s.settings.captainLlm?.hasKey ? ' (已配)' : ''}`}
+            </button>
             <button className="btn ghost sm" onClick={() => setAdv(!adv)}>{adv ? '收起高级' : '⚙ 高级设置'}</button>
           </div>
+          {showCapBrain && (
+            <div className="note-box" style={{ marginTop: '.65rem', display: 'flex', flexDirection: 'column', gap: '.45rem' }}>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <b>🧠 内置队长独立大脑（可选 · 支持 GPT / Claude / DeepSeek / OpenRouter）</b>
+                {s.settings.captainLlm?.hasKey && (
+                  <button
+                    className="btn ghost sm"
+                    onClick={async () => {
+                      await window.hive.clearCaptainLlm();
+                      setCapKey(''); setCapDet(null);
+                      setCapNote('✅ 已恢复复用上方免费 Gemini Key（自动挑最强 Pro/Flash）');
+                    }}
+                  >
+                    恢复复用 Gemini Key
+                  </button>
+                )}
+              </div>
+              <span className="muted" style={{ fontSize: '.8rem' }}>
+                留空则默认复用上方 Gemini Key 并自动优先最新 Pro/Flash 旗舰模型；若想让 ChatGPT / Claude / DeepSeek 单独当总导演（同时保持免费 Gemini 做视频审片），直接粘贴对应 API Key 即可：
+              </span>
+              <input
+                value={capKey}
+                placeholder={s.settings.captainLlm?.hasKey ? `已配置独立大脑：${s.settings.captainLlm.provider} · ${s.settings.captainLlm.model}（粘贴新 Key 可替换）` : '可选：粘贴 OpenAI (sk-proj-...) / OpenRouter (sk-or-...) / DeepSeek Key'}
+                spellCheck={false}
+                onChange={async (e) => {
+                  const v = e.target.value;
+                  setCapKey(v);
+                  setCapNote('');
+                  if (v.trim().length >= 15) {
+                    const r = await window.hive.detectKey(v.trim()).catch(() => null);
+                    setCapDet(r);
+                  } else {
+                    setCapDet(null);
+                  }
+                }}
+              />
+              {capDet && (
+                <div className="row" style={{ gap: '.45rem' }}>
+                  <select
+                    style={{ flex: 1 }}
+                    value={capDet.model}
+                    onChange={(e) => setCapDet({ ...capDet, model: e.target.value })}
+                  >
+                    {(capDet.models && capDet.models.length ? capDet.models : [capDet.model]).slice(0, 30).map((m) => <option key={m} value={m}>{m}</option>)}
+                  </select>
+                  <button
+                    className="btn ok sm"
+                    onClick={async () => {
+                      await window.hive.saveCaptainLlm({ provider: capDet.name, base: capDet.base, model: capDet.model, key: capKey.trim() });
+                      setCapNote(`✅ 队长已切换至独立大脑：${capDet.name} · ${capDet.model}（AI 审片仍继续使用上方免费 Gemini）`);
+                    }}
+                  >
+                    保存队长大脑
+                  </button>
+                </div>
+              )}
+              {capNote && <div className="ok-t" style={{ fontSize: '.8rem' }}>{capNote}</div>}
+            </div>
+          )}
           {testRes && (
             <div className={`note-box ${testRes.ok ? 'ok-t' : 'bad-t'}`} style={{ marginTop: '.6rem', fontSize: '.84rem', lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
               {testRes.msg}

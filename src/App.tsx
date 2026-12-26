@@ -8,6 +8,7 @@ import ReversePrompt from './pages/ReversePrompt';
 import Delivery from './pages/Delivery';
 import Logs from './pages/Logs';
 import UpdateModal from './components/UpdateModal';
+import { AgreementGate, VpnNotice, AGREEMENT_VERSION } from './components/StartupGate';
 import { ClipHiveLogo } from './components/ClipHiveLogo';
 import { SunIcon, MoonIcon, FontA, BrainIcon, SparklesIcon, ReviewIcon, UsersIcon, PackageIcon, LogsIcon, GearIcon } from './icons';
 
@@ -25,6 +26,7 @@ export default function App() {
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [updToast, setUpdToast] = useState('');
+  const [showVpn, setShowVpn] = useState(true);
 
   const handleQuickCheckUpdate = async () => {
     if (updateInfo?.hasUpdate) {
@@ -75,6 +77,10 @@ export default function App() {
   }, [s?.settings.theme, s?.settings.fontScale]);
 
   if (!s) return <div style={{ padding: 40 }}>加载中…</div>;
+  // 未同意最新版《用户使用协议及免责声明》前，绝不渲染软件主界面
+  if (s.settings.agreementVersion !== AGREEMENT_VERSION) {
+    return <AgreementGate onAccepted={() => window.hive.state().then(setS)} />;
+  }
   const pending = s.projects.reduce((n, p) => n + p.shots.filter((x) => x.status === 'review').length, 0);
   const running = s.projects.reduce((n, p) => n + p.shots.filter((x) => x.status === 'running').length, 0);
   const queued = s.projects.reduce((n, p) => n + p.shots.filter((x) => x.status === 'queued').length, 0);
@@ -207,6 +213,7 @@ export default function App() {
           </div>
         )}
       </main>
+      {showVpn && <VpnNotice onClose={() => setShowVpn(false)} />}
       {showUpdateModal && updateInfo && (
         <UpdateModal
           info={updateInfo}

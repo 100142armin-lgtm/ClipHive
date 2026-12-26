@@ -41,17 +41,41 @@ function renderInlineBold(text: string) {
 const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSettings?: () => void }>(
   function NativeCaptainPane({ s, goSettings }, ref) {
     const [msgs, setMsgs] = useState<ChatMsg[]>([]);
+    const [historyLoaded, setHistoryLoaded] = useState(false);
     const [input, setInput] = useState('');
     const [attached, setAttached] = useState<LocalFile[]>([]);
     const [sending, setSending] = useState(false);
     const [err, setErr] = useState('');
     const [composerHeight, setComposerHeight] = useState<number | null>(null);
+    const [showScriptModal, setShowScriptModal] = useState(false);
+    const [scriptDraft, setScriptDraft] = useState('');
+    const [liveModels, setLiveModels] = useState<string[]>([]);
     const listRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLTextAreaElement | null>(null);
     const msgsRef = useRef<ChatMsg[]>([]);
     const sendingRef = useRef(false);
 
-    useEffect(() => { msgsRef.current = msgs; }, [msgs]);
+    useEffect(() => {
+      window.hive.getCaptainHistory().then((saved) => {
+        if (Array.isArray(saved) && saved.length) {
+          setMsgs(saved as ChatMsg[]);
+        }
+        setHistoryLoaded(true);
+      }).catch(() => setHistoryLoaded(true));
+    }, []);
+    useEffect(() => {
+      msgsRef.current = msgs;
+      if (historyLoaded) {
+        window.hive.saveCaptainHistory(msgs.slice(-80)).catch(() => {});
+      }
+    }, [msgs, historyLoaded]);
+    useEffect(() => {
+      if (s.settings.llm?.hasKey || s.settings.captainLlm?.hasKey) {
+        window.hive.listLlmModels({ target: s.settings.captainLlm?.hasKey ? 'captain' : 'main' })
+          .then((list) => { if (Array.isArray(list) && list.length) setLiveModels(list); })
+          .catch(() => {});
+      }
+    }, [s.settings.llm?.hasKey, s.settings.captainLlm?.hasKey]);
     useEffect(() => { inputRef.current?.focus(); }, []);
     useEffect(() => {
       if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
@@ -84,7 +108,8 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
       window.addEventListener('mouseup', onUp);
     };
 
-    const hasKey = !!s.settings.llm?.hasKey;
+    const hasKey = !!(s.settings.llm?.hasKey || s.settings.captainLlm?.hasKey);
+    const pinnedScriptLen = (s.settings.scriptBible || '').trim().length;
 
     const sendMessage = async (textOverride?: string, imgsOverride?: LocalFile[], isSystemAlert = false) => {
       const text = (textOverride !== undefined ? textOverride : input).trim();
@@ -121,9 +146,12 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
       setMsgs(nextHistory);
 
       try {
-        const apiMessages = nextHistory.slice(-16).map((m, idx) => ({
+        // 告警与老板对话隔离：保留最近 28 条老板亲口指令与队长回复，系统突发告警最多仅留最新 2 条，绝不让告警刷屏冲掉老板剧本！
+        const systemIds = new Set(nextHistory.filter((m) => m.role === 'system').slice(-2).map((m) => m.id));
+        const filtered = nextHistory.filter((m) => m.role !== 'system' || systemIds.has(m.id)).slice(-30);
+        const apiMessages = filtered.map((m, idx) => ({
           role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
-          text: idx === nextHistory.slice(-16).length - 1 ? apiText : m.text + (m.images?.length ? `\n[附带本地图: ${m.images.map((x) => x.path).join(', ')}]` : ''),
+          text: idx === filtered.length - 1 ? apiText : m.text + (m.images?.length ? `\n[附带本地图: ${m.images.map((x) => x.path).join(', ')}]` : ''),
           images: m.images?.map((x) => x.path),
         }));
         const res = await window.hive.commanderNativeChat({ messages: apiMessages });
@@ -183,19 +211,48 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
     return (
       <div className="native-chat-wrap">
         <div className="native-chat-head">
-          <div className="row" style={{ gap: '.45rem' }}>
+          <div className="row" style={{ gap: '.45rem', flexWrap: 'wrap' }}>
             <span className="tag t-approved">⚡ 内置原生队长 · 0 拒答</span>
             {hasKey ? (
-              <span className="muted" style={{ fontSize: '.78rem' }}>
-                模型：{s.settings.llm?.model} · 实时同步全盘兵力 & AI审片评分
-              </span>
+              <select
+                aria-label="队长大脑模型"
+                title="切换内置总导演使用的大脑模型（默认自动优先你 Key 下最强的 Pro 旗舰 → 标准 Flash）"
+                value={s.settings.captainLlm?.hasKey ? (s.settings.captainLlm.model || '') : (s.settings.captainModel || '')}
+                style={{ width: 'auto', padding: '.16rem .45rem', fontSize: '.76rem', borderRadius: '.45rem' }}
+                disabled={!!s.settings.captainLlm?.hasKey}
+                onChange={(e) => window.hive.setSettings({ captainModel: e.target.value })}
+              >
+                {s.settings.captainLlm?.hasKey ? (
+                  <option value={s.settings.captainLlm.model || ''}>🧠 独立大脑：{s.settings.captainLlm.provider} · {s.settings.captainLlm.model}</option>
+                ) : (
+                  <>
+                    <option value="">🧠 自动最强旗舰（Pro → Flash）</option>
+                    {liveModels.slice(0, 20).map((m) => <option key={m} value={m}>🧠 {m}</option>)}
+                  </>
+                )}
+              </select>
             ) : (
               <button className="btn sm" onClick={() => goSettings && goSettings()}>⚠ 去设置填免费 Gemini Key →</button>
             )}
           </div>
           <div className="row" style={{ gap: '.35rem' }}>
+            <button
+              className={`btn ${pinnedScriptLen > 0 ? 'ok' : 'ghost'} sm`}
+              title="查看或锁定当前定稿剧本（永久钉在队长大脑最前面，不管聊多少轮、重启软件都绝不漏镜、不改旁白）"
+              onClick={() => { setScriptDraft(s.settings.scriptBible || ''); setShowScriptModal(true); }}
+            >
+              {pinnedScriptLen > 0 ? `📌 已锁剧本 (${pinnedScriptLen}字)` : '📌 锁定剧本'}
+            </button>
             {msgs.length > 0 && (
-              <button className="btn ghost sm" disabled={sending} onClick={() => { setMsgs([]); setErr(''); }}>
+              <button
+                className="btn ghost sm"
+                disabled={sending}
+                onClick={() => {
+                  setMsgs([]);
+                  setErr('');
+                  window.hive.clearCaptainHistory().catch(() => {});
+                }}
+              >
                 🗑️ 新对话
               </button>
             )}
@@ -243,6 +300,17 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
                     </div>
                   )}
                   <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6, fontSize: '.9rem' }}>{renderInlineBold(prose)}</div>
+                  {m.role === 'user' && m.text.length >= 300 && /镜头|分镜|旁白|剧本|shot\s*0?1/i.test(m.text) && (
+                    <div className="row" style={{ marginTop: '.35rem', justifyContent: 'flex-end' }}>
+                      <button
+                        className="btn ghost sm"
+                        style={{ fontSize: '.74rem', padding: '.16rem .5rem' }}
+                        onClick={() => window.hive.setSettings({ scriptBible: m.text })}
+                      >
+                        📌 钉为当前定稿剧本（防遗忘）
+                      </button>
+                    </div>
+                  )}
 
                   {m.execResults && m.execResults.length > 0 && (
                     <div className="native-exec-box">
@@ -335,6 +403,51 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
             </button>
           </div>
         </div>
+
+        {showScriptModal && (
+          <div className="modal" onClick={() => setShowScriptModal(false)}>
+            <div className="card" style={{ width: 'min(56rem, 94vw)', maxHeight: '88vh', display: 'flex', flexDirection: 'column', gap: '.65rem' }} onClick={(e) => e.stopPropagation()}>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <h3 style={{ margin: 0 }}>📌 当前定稿剧本（剧本圣经 · 永久常驻队长视野）</h3>
+                <button className="btn ghost sm" onClick={() => setShowScriptModal(false)}>✕ 关闭</button>
+              </div>
+              <p className="muted" style={{ margin: 0, fontSize: '.84rem', lineHeight: 1.55 }}>
+                把你的完整分镜剧本、固定人物与道具资产表、原语种旁白粘贴在这里锁定。<b>无论后续返工多少轮、刷了多少条系统上报、甚至重启软件，队长每一轮都能完整看到这份定稿剧本，绝不漏镜、绝不篡改原语种台词！</b>
+              </p>
+              <textarea
+                value={scriptDraft}
+                onChange={(e) => setScriptDraft(e.target.value)}
+                placeholder="直接粘贴完整剧本（支持中英双语分镜、固定人物资产、非洲葡语/菲律宾语/中文旁白…）；留空保存则解除锁定"
+                style={{ flex: 1, minHeight: '22rem', maxHeight: '56vh', fontSize: '.88rem', lineHeight: 1.6 }}
+              />
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <button
+                  className="btn ghost sm"
+                  disabled={!scriptDraft.trim()}
+                  onClick={async () => {
+                    setScriptDraft('');
+                    await window.hive.setSettings({ scriptBible: '' });
+                    setShowScriptModal(false);
+                  }}
+                >
+                  🗑️ 清空并解除锁定
+                </button>
+                <div className="row" style={{ gap: '.45rem' }}>
+                  <span className="muted" style={{ fontSize: '.8rem' }}>当前 {scriptDraft.trim().length} 字</span>
+                  <button
+                    className="btn ok"
+                    onClick={async () => {
+                      await window.hive.setSettings({ scriptBible: scriptDraft.trim() });
+                      setShowScriptModal(false);
+                    }}
+                  >
+                    💾 锁定为当前定稿剧本
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

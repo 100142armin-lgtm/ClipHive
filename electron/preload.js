@@ -2,17 +2,20 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const call = (n) => (...a) => ipcRenderer.invoke(n, ...a);
 contextBridge.exposeInMainWorld('hive', {
-  state: call('state'), platforms: call('platforms'), motionPresets: call('motion:list'), saveCustomMotionPresets: call('motion:saveCustom'), setPaused: call('engine:setPaused'),
+  quitApp: call('app:quit'), state: call('state'), platforms: call('platforms'), motionPresets: call('motion:list'), saveCustomMotionPresets: call('motion:saveCustom'), setPaused: call('engine:setPaused'),
   addAccount: call('account:add'), addAccountsBulk: call('account:addBulk'), updateAccount: call('account:update'), removeAccount: call('account:remove'), cloneGoogleAccount: call('account:cloneGoogle'),
   loginAccount: call('account:login'), markLoggedIn: call('account:markLoggedIn'), clearCooldown: call('account:clearCooldown'), workerScreenshot: call('worker:screenshot'), getTotp: call('account:totp'),
   checkQuota: call('account:checkQuota'), checkAllQuotas: call('account:checkAllQuotas'), refreshPairCode: call('api:refreshPairCode'),
   launcherInfo: call('launcher:info'), launchIncognito: call('launcher:open'), closeIncognito: call('launcher:closeAll'),
-  createProjects: call('projects:create'), approve: call('shot:approve'), reject: call('shot:reject'), retry: call('shot:retry'), editShot: call('shot:edit'),
+  createProjects: call('projects:create'), approve: call('shot:approve'), reject: call('shot:reject'), retry: call('shot:retry'), retryNoImage: call('shot:retryNoImage'), editShot: call('shot:edit'),
   setSettings: call('settings:set'), detectKey: call('llm:detect'), saveLlm: call('llm:save'), testVisualLlm: call('llm:testVisual'), storyboard: call('llm:storyboard'),
   loadSheet: call('sheet:load'), loadCsv: call('sheet:loadCsv'), formatExportName: call('sheet:formatName'), prepareSheetRow: call('sheet:prepare'),
   reveal: call('open'), openUrl: call('open:url'), apiInfo: call('api:info'),
   appInfo: call('app:info'), checkUpdate: call('update:check'), downloadUpdate: call('update:download'), installUpdate: call('update:install'),
-  getLlmKey: call('llm:getKey'), clearLlm: call('llm:clear'), copy: call('clipboard'),
+  getLlmKey: call('llm:getKey'), clearLlm: call('llm:clear'), listLlmModels: call('llm:listModels'),
+  saveCaptainLlm: call('captain:saveLlm'), clearCaptainLlm: call('captain:clearLlm'),
+  getCaptainHistory: call('captain:getHistory'), saveCaptainHistory: call('captain:saveHistory'), clearCaptainHistory: call('captain:clearHistory'),
+  copy: call('clipboard'),
   removeProject: call('projects:remove'), clearProjects: call('projects:clear'), exportProjects: call('export'),
   commanderBriefing: call('commander:briefing'), commanderParse: call('commander:parse'), commanderExecute: call('commander:execute'), commanderNativeChat: call('commander:nativeChat'), commanderPickLocalMedia: call('commander:pickLocalMedia'), commanderPickReverseMedia: call('commander:pickReverseMedia'), commanderReversePrompt: call('commander:reversePrompt'), commanderFissionPrompts: call('commander:fissionPrompts'), reverseEngineStatus: call('commander:reverseEngineStatus'), installReverseEngine: call('commander:installReverseEngine'),
   exportTeamTemplate: call('template:export'), importTeamTemplate: call('template:import'), buildDiagnostics: call('diagnostics:build'), syncSelectors: call('selectors:sync'),

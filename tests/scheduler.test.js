@@ -515,3 +515,55 @@ test('Engine.addAccountsBulk：批量导入多邮箱自动去重、免存密码�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('切回自由模式（lockedPlatform:""）自动释放旧排队项目的 strictPlatform，队长可立刻转池', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { Engine } = require('../electron/engine');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliphive_unlock_'));
+  try {
+    const eng = new Engine({ dataDir: dir, driver: { generate: async () => ({ ok: true }) } });
+    eng.setSettings({ lockedPlatform: 'muse' });
+    eng.createProjects([{ title: '旧Muse任务', shots }], { platform: 'muse', withImage: false, lockPlatform: true });
+    assert.equal(eng.state.projects[0].strictPlatform, true);
+
+    // 仍在硬锁时禁止转池
+    const blocked = eng.reassignPool({ fromPlatform: 'muse', toPlatform: 'vids' });
+    assert.equal(blocked.blockedByLock, true);
+
+    // 老板点「自由」解锁后，旧排队项目的 strictPlatform 自动释放；
+    // 规则 A：若原池仍有可用额度账号，必须继续同池轮询，严禁提前跨池
+    eng.state.accounts.push(
+      { id: 'm1', platform: 'muse', email: 'm1@t', enabled: true, loggedIn: true, credits: 50, busy: false },
+      { id: 'v1', platform: 'vids', email: 'v1@t', enabled: true, loggedIn: true, credits: 500, busy: false }
+    );
+    eng.setSettings({ lockedPlatform: '' });
+    assert.equal(eng.state.projects[0].strictPlatform, false);
+    const staySame = eng.reassignPool({ fromPlatform: 'muse', toPlatform: 'vids' });
+    assert.equal(staySame.movedProjects, 0);
+    assert.equal(staySame.skippedHasCredits, 1, '同平台还有可用额度号时应继续同池轮询，不提前切池');
+
+    // 规则 B：当原平台全部账号积分耗尽（含剩 2% 低于 Muse 5% 起拍门槛、无任何可接力号）后，
+    // 即使旧项目带有历史 strictPlatform:true，自由模式下也自动放行切换到健康池接力完成，且 quotas().usable 准确报 0
+    eng.state.accounts[0].credits = 2;
+    eng.state.projects[0].strictPlatform = true;
+    assert.equal(eng.quotas().find((q) => q.platform === 'muse').usable, 0, '低于视频起拍门槛的号不应误计为可用');
+    eng.state.projects[0].shots.push({ id: 's2', index: 2, stage: 'video', status: 'queued', sourceImage: 'tail1.jpg', anchorImage: 'anchor.jpg', versions: [] });
+    eng.state.projects[0].shots[0].status = 'approved';
+    const moved = eng.reassignPool({ fromPlatform: 'muse', toPlatform: 'vids' });
+    assert.equal(moved.movedProjects, 1);
+    assert.equal(moved.movedShots, 1);
+    assert.equal(eng.state.projects[0].platform, 'vids');
+    assert.equal(eng.state.projects[0].strictPlatform, false);
+    assert.equal(eng.state.projects[0].shots[1].sourceImage, 'tail1.jpg', '跨池接力必须保留上段尾帧');
+
+    // 防重复建单护栏：未完成项目同名检测命中，已完工项目不阻拦
+    assert.ok(eng.findActiveDuplicate('旧Muse任务'), '未完工同名项目应被防重护栏拦截');
+    assert.ok(eng.findActiveDuplicate('  旧muse任务  '), '忽略大小写与首尾空格命中');
+    eng.state.projects[0].finalFile = 'done.mp4';
+    assert.equal(eng.findActiveDuplicate('旧Muse任务'), null, '已完工项目不拦截后续新项目');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

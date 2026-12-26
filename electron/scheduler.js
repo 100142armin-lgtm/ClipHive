@@ -43,7 +43,7 @@ function createProject({ title, shots, platform = '', platforms = [], withImage 
     sheetUrl, sheetRowIndex,
     lockPlatform: pool.length > 0 ? true : lockPlatform,
     strictPlatform: Boolean(strictPlatform),
-    lockedPlatform: pool[0] || null, createdAt: Date.now(), status: 'active',
+    lockedPlatform: pool[0] || null, createdAt: Date.now(), timings: { createdAt: Date.now() }, status: 'active',
     shots: shots.map((s, i) => {
       const sImgOnly = Boolean(s.imageOnly || onlyImg);
       return {
@@ -53,13 +53,15 @@ function createProject({ title, shots, platform = '', platforms = [], withImage 
         qcCriteria: String(s.qcCriteria || s.qc_criteria || qcCriteria || '').trim(),
         sourceImage: s.sourceImage || '',
         anchorImage: s.anchorImage || sourceImages[0] || (i === 0 ? (s.sourceImage || '') : ''),
-        useTailFrame: sImgOnly ? false : Boolean(s.useTailFrame),
+        useTailFrame: (sImgOnly || withImage) ? false : Boolean(s.useTailFrame),
         imageOnly: sImgOnly,
         tailFrameFile: '',
+        qcStartFrameFile: '',
         qcGridFile: '',
         qcVideoFile: '',
         aiQc: null,
         visualRetries: 0,
+        timings: {},
         stage: (sImgOnly || withImage) ? 'image' : 'video', status: 'queued', retries: 0,
         versions: [], feedback: [], triedAccounts: [],
       };
@@ -118,12 +120,44 @@ function complete(state, job, result) {
   account.currentTaskTitle = '';
   account.lastActiveAt = Date.now();
   if (result.ok) {
+    const finishedAt = Date.now();
+    const startedAt = shot.startedAt || finishedAt;
+    const durationMs = Math.max(0, finishedAt - startedAt);
     account.completedCount = (account.completedCount || 0) + 1;
     account.consecutiveFails = 0;
     account.lastError = '';
     account.credits = Math.max(0, account.credits - job.cost);
-    shot.versions.push({ v: shot.versions.length + 1, stage: shot.stage, file: result.file, qcGridFile: result.qcGridFile || '', qcVideoFile: result.qcVideoFile || '', account: account.id, platform: account.platform, prompt: shot.stage === 'image' ? shot.imagePrompt : shot.videoPrompt, at: Date.now() });
+    shot.versions.push({
+      v: shot.versions.length + 1,
+      stage: shot.stage,
+      file: result.file,
+      qcGridFile: result.qcGridFile || '',
+      qcVideoFile: result.qcVideoFile || '',
+      account: account.id,
+      platform: account.platform,
+      prompt: shot.stage === 'image' ? shot.imagePrompt : shot.videoPrompt,
+      startedAt,
+      at: finishedAt,
+      durationMs,
+    });
+    shot.timings = shot.timings || {};
+    if (!shot.timings.firstStartedAt) shot.timings.firstStartedAt = startedAt;
+    shot.timings[shot.stage === 'image' ? 'image' : 'video'] = { startedAt, finishedAt, durationMs };
+    // 记录分平台真实出片速度样本（供「队员雷达」实时统计各平台平均出片速度）
+    if (durationMs > 0 && durationMs <= 30 * 60 * 1000) {
+      state.metrics = state.metrics || {};
+      const pm = state.metrics[account.platform] || (state.metrics[account.platform] = { videoMs: 0, videoCount: 0, imageMs: 0, imageCount: 0 });
+      if (shot.stage === 'image') {
+        pm.imageMs = (pm.imageMs || 0) + durationMs;
+        pm.imageCount = (pm.imageCount || 0) + 1;
+      } else {
+        pm.videoMs = (pm.videoMs || 0) + durationMs;
+        pm.videoCount = (pm.videoCount || 0) + 1;
+      }
+    }
+    shot.updatedAt = finishedAt;
     if (result.tailFrameFile) shot.tailFrameFile = result.tailFrameFile;
+    if (result.qcStartFrameFile) shot.qcStartFrameFile = result.qcStartFrameFile;
     if (result.qcGridFile) shot.qcGridFile = result.qcGridFile;
     if (result.qcVideoFile) shot.qcVideoFile = result.qcVideoFile;
     shot.status = 'review';
@@ -172,9 +206,23 @@ function approve(state, shotId) {
   const shot = findShot(state, shotId);
   if (!shot || shot.status !== 'review') return false;
   if (shot.stage === 'image' && !shot.imageOnly) {
+    // 关键闭环：首帧图质检通过后，自动把这张通过的高清首帧图绑定到 shot.sourceImage 再转入视频阶段！
+    const latestImg = (shot.versions || []).filter((v) => v.stage === 'image' && v.file).pop();
+    if (latestImg && latestImg.file) {
+      shot.sourceImage = latestImg.file;
+      if (!shot.anchorImage) shot.anchorImage = latestImg.file;
+    }
     shot.stage = 'video'; shot.status = 'queued'; shot.retries = 0; shot.triedAccounts = [];
+    shot.aiQc = null; shot.visualRetries = 0;
   } else {
     shot.status = 'approved';
+    shot.approvedAt = Date.now();
+    shot.updatedAt = shot.approvedAt;
+    shot.timings = shot.timings || {};
+    shot.timings.approvedAt = shot.approvedAt;
+    if (shot.timings.firstStartedAt) {
+      shot.timings.totalMs = Math.max(0, shot.approvedAt - shot.timings.firstStartedAt);
+    }
   }
   return true;
 }

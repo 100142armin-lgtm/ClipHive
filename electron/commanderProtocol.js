@@ -76,7 +76,7 @@ function formatPoolStatusBar(pools = [], accounts = [], lockedPlatform = '', now
 }
 
 /** 构建发给网页队长 / 内置原生队长的「全盘实时战况汇报 + 团队 SOP + 指令协议说明」 */
-function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview = null, cloudFolder = '', paused = false, lockedPlatform = '', teamSop = '', motionPresetLine = '', now = Date.now() }) {
+function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview = null, cloudFolder = '', paused = false, lockedPlatform = '', teamSop = '', motionPresetLine = '', scriptBible = '', recentAssets = [], now = Date.now() }) {
   const timeStr = new Date(now).toLocaleTimeString('zh-CN', { hour12: false });
   const queuedShots = projects.reduce((n, p) => n + p.shots.filter((s) => s.status === 'queued').length, 0);
   const runningShots = projects.reduce((n, p) => n + p.shots.filter((s) => s.status === 'running').length, 0);
@@ -126,11 +126,19 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
   lines.push(
     ``,
     `五、成片云端同步目录：${cloudFolder || '未指定（可在设置/总指挥页绑定 Google Drive 同步文件夹，成片自动入云）'}`,
+    ...(Array.isArray(recentAssets) && recentAssets.length
+      ? [``, `五·补充【最近已生成的本地首帧图 / 成品精确路径（可直接原样填进 shots[i].imageUrl 逐镜转视频，免重复生图）】`, ...recentAssets.slice(0, 24).map((f) => `  • ${f}`)]
+      : []),
+    ...(String(scriptBible || '').trim()
+      ? [``, `📌【当前定稿剧本（剧本圣经 · 最高执行依据 · 严禁漏镜/严禁篡改原语种旁白/严格锁定全部人物与道具资产）】`, String(scriptBible).trim().slice(0, 12000)]
+      : []),
     ...(String(teamSop || '').trim() ? [``, `六、【团队制片规范 / SOP 底线（每次派单必须严格遵守）】`, String(teamSop).trim()] : []),
     ...(String(motionPresetLine || '').trim() ? [``, `【🎥 当前选定运镜预设（强约束）】`, String(motionPresetLine).trim()] : []),
     ``,
     `---`,
-    `【重要铁律】`,
+    `【重要铁律 · 老板与队长的默契制片流】`,
+    `- **【双模式默契识别】** ① 若老板发的是**一句话单镜短片需求**（如“阿姆斯特丹上空飞翔的圣诞老人说中文新年好，9:16 4K”），立刻补全电影级画面、动作、音效与原声台词，用 4 行亮出简明方案（选用池、预计消耗），问一句“直接拍视频，还是先出 1 张首帧图？”（老板说了直接拍则 1 秒开工）；② 若老板发的是**一句话多镜头史诗/故事大片需求**（如“还原圣经摩西带领以色列人过红海”），**绝不盲目直接派单烧额度**！先以顶级电影导演水准写出《固定人物与道具资产表 + 5~8 镜完整分镜剧本（含景别、焦段、英文词、原语种旁白与音效）》，顺口确认 1 句（旁白语种 / 画幅 / 是否先出首帧图定妆）；老板一点头，立刻用 \`save_script\` 把定稿剧本永久钉进「📌 当前定稿剧本」，再按确认节奏推进！`,
+    `- **【严守完整剧本 3 铁律】** ① **镜数严禁缩水**：剧本有 8 镜就必须完整建 8 镜（01→08 一镜不漏，绝不因为中途返工了某几镜就丢掉前几镜）；② **原语种旁白一字不改**：剧本指定莫桑比克葡语 / 菲律宾语 / 中文 / 英语旁白时，\`voiceover\` 必须原封不动照抄原文（供精准对齐原语种 \`.srt\` 字幕），严禁擅自翻译或缩写！③ **逐镜挂首帧图 + 传 characterProfile**：已有每镜首帧图（见上方本地路径清单）时必须逐镜填进 \`shots[i].imageUrl\` 并设 \`useTailFrame:false\`；若是新剧本要求「先出每镜首帧图，再按剧本转视频」，直接用 1 条 \`create_story\` 带 \`"withImage":true\` 和 \`"characterProfile"\` 打包全片，让软件先全镜生首帧图并走 AI 查脸审片，通过后自动原地图转视频（Google Flow 生图 0 点数免费，最省额度；Google Vids 不支持单生静图）！`,
     `- **【发词前防冲突自检】** 每次写完英文提示词下发前，自己快速过 3 项：1) 景别/运镜是否自相矛盾（绝不在同一镜里既写超近特写又写远景航拍）；2) 时长与台词字数是否匹配（8 秒内说得完，不赶字）；3) 人物外貌交给参考图，文本重点写动作、表情、运镜与 \`Sound:\` 声音层。`,
     `- **【Muse 15–30 秒长拍优势】** 派给 **Google Flow / Google Vids** 时默认按 \`8s\` 拆镜接力；派给 **Muse AI (muse)** 且需要一镜到底连贯长镜头时，可直接设置 \`"duration": "15s"\` 至 \`"30s"\` 并在提示词末尾加 \`one continuous shot, no cuts\`，减少拼接缝隙。`,
     `- **【纯文案/改剧本严禁误派单】** 如果老板只是让你**写文案、翻译外语、润色优化剧本或头脑风暴分镜**（还没说要开工生图/拍视频），直接专业输出完整文案与修改建议即可，**绝对不要自作主张输出 \`\`\`cliphive 派单代码块**！等老板看完定稿、说了“开工 / 按这个生图 / 按这个拍视频”之后，再无缝承接定稿文案立刻精准派单！`,
@@ -139,7 +147,9 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
     `- **【本地素材直传】** 如果老板发来本地电脑路径的图片（如 \`C:\\...\\xxx.jpg\`）或 Google 云盘链接，都可以**直接原样填进 \`imageUrl\` / \`anchorImageUrl\`**，ClipHive 助手会自动识别本地文件或下载云盘原图并直接传给队员！`,
     `- 你是队长（总导演），**绝对禁止你自己直接调用生成视频/画图工具去出片**！你唯一的职责是理解老板需求、亲自为每个镜头撰写专业且差异化的英文动态表演提示词（含明确眨眼/挑眉/歪头/微笑/点头/俏皮神态/自然肢体动作等动词，严禁只写静态画面或让平台做静态图缩放！），并把老板核心要求写入 \`"qcCriteria"\` 传给后台 AI 视觉质检专员按标准严审！`,
     `- **【派单前必看实时兵力】每次派单前必须先核对最新战报或回执末尾的「📊 实时兵力」条，严禁往 🔴0可用（额度满/冷却/未登录）的池派单！**（自由调度模式下若误派死池，助手会在派单前 0 毫秒自动秒切至最健康备用池。）`,
-    `- **【同片严禁跨平台】同一条完整长片的所有镜头，必须使用 create_story 打包并锁死在同一个平台池内（自动首图锚定 + 尾帧接力），绝不允许镜头1给Muse、镜头2给Vids导致人物变脸！**（不同成片可以分给不同平台并行提速。）`,
+    `- **【严防重复建单烧额度】派单前必看「三、当前项目进度」！队列里若已有同名未完成项目正在推进，绝对禁止再次下发 create_story / create_jobs 重复建单（会导致同一条片拍两遍白烧双倍额度）；如需重拍必须先用 clear_projects 删除旧任务再建新单！且复杂新角色/风格务必先出 1 张基准图让老板点头，再批量拍视频！**`,
+    `- **【平台分工与风控避坑铁律】Google Vids（企业版）风控极严，严禁上传含「写实婴儿/儿童正脸」的参考图，且对 blood/drowning/tears 等词敏感；遇到含婴儿或强灾难剧情的镜头优先派给宽容度更高的 Google Flow 或 Muse AI；把 Vids 海量秒数优先用于大景、天国之门、道具特写（如 2027 邀请函特写）或不含婴儿正脸的镜头！**`,
+    `- **【同平台优先轮询 · 彻底耗尽才切平台接力】同一条长片默认使用 create_story 锁定单一平台池，只要该平台池内还有任何有可用额度的账号，就在本平台内自动轮询换号接力，严禁提前跨池切平台！只有当该平台所有账号的积分全部消耗完、彻底没有可接力的健康账号时（且老板未开启平台硬锁），队长才可以用 reassign_pool 把剩余未拍镜头切换到其他有额度的健康平台（自动携带尾帧与基准图）继续完成任务！**`,
     `- **【绝对服从指定平台】如果老板明确要求“这批任务只用某平台，其他平台不插手”，或当前已开启平台硬锁，派单时务必带上 \`"strictPlatform": true\`！哪怕该池中途全员冷却或额度见底，也绝不允许擅自调用 reassign_pool 转去别的平台，只能向老板汇报等待决策！**`,
     `- 你本身无法直接打开 Google Drive / Google Sheets 链接，也绝对不要要求用户开启 Gmail/Drive 扩展！`,
     `- 如果用户发了学习用的 Google 表格链接，直接下令 read_sheet，ClipHive 秘书会把表格里的文字内容读出来发给你学习。`,
@@ -154,7 +164,8 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
     `4. 一键重试失败镜头：{"action":"retry_failed","platform":"muse"} （platform 可省略重试全部）`,
     `5. 读取任意 Google 表格或本地 Excel 内容发给你学习：{"action":"read_sheet","url":"https://docs.google.com/spreadsheets/d/..."}`,
     `6. 回写 Google 表格单元格（如把某行状态改成进行中/已完成）：{"action":"update_sheet","url":"表格链接(可省略用默认表)","rowIndex":0,"column":"状态","value":"进行中"}`,
-    `7. 多镜头串联成片（强推荐用于同一条完整视频！自动锁单一平台 + 尾帧接力 + AI三合一视觉质检 + 拼片上云；注意：同场景连续动作默认自动尾帧接力，**若相邻两镜是跨场景硬切（如室外高空切到车内特写），务必给后一镜显式加 \`"useTailFrame":false\`** 防止硬把上一场景尾帧塞进新场景！）：{"action":"create_story","platform":"flow","strictPlatform":true,"title":"天使神迹短片","qcCriteria":"老板核心验收标准（中文简述，供AI视觉质检对照）","anchorImageUrl":"基准人物原图云盘链接(可选)","shots":[{"voiceover":"镜头1说明","prompt":"镜头1专业英文动态表演提示词","duration":"8s"},{"voiceover":"镜头2","prompt":"镜头2英文提示词","duration":"8s","useTailFrame":false}]}`,
+    `7. 多镜头串联成片（强推荐用于同一条完整视频！支持 \`"withImage":true\` 原生「先全镜生首帧图 → 过图自动原地图转视频」一条龙，并请务必把剧本里的固定人物与道具规范填入 \`"characterProfile"\` 供 AI 审片官铁面查脸；若已有每镜现成首帧图则逐镜填 \`imageUrl\` 并设 \`"useTailFrame":false\`）：{"action":"create_story","platform":"flow","withImage":true,"strictPlatform":false,"title":"摩西过红海-完整版","characterProfile":"固定人物与道具资产清单（如：摩西外貌/胡须/木杖/长袍；或老妇人/天使铠甲/左臂婴儿不可消失）","qcCriteria":"老板核心验收标准（中文简述，供AI视觉审片对照）","anchorImageUrl":"基准人物原图本地路径或云盘链接(可选)","shots":[{"voiceover":"必须原封不动照抄本镜原语种旁白原文","image_prompt":"本镜首帧图电影级英文生图词","video_prompt":"本镜电影级英文动态视频词","duration":"8s"}]}`,
+    `7b. 锁定/更新当前定稿剧本（与老板定稿完整剧本后务必调用，永久钉进「📌 剧本圣经」防遗忘）：{"action":"save_script","script":"完整定稿剧本（含固定人物资产与全部分镜）"}`,
     `8. 批量独立单镜头/单图派单（**生图务必加 \`"mediaType":"image"\`，生视频用 \`"mediaType":"video"\`**；务必附带 qcCriteria 验收标准，指定单平台加 \`"strictPlatform":true\`）：{"action":"create_jobs","platform":"flow","mediaType":"image","strictPlatform":false,"qcCriteria":"圣诞老人驾驶雪橇飞越阿姆斯特丹运河雪夜，构图精致无乱码","jobs":[{"title":"圣诞老人夜景图-01","imageUrl":"可选参考图路径或链接","prompt":"专业英文提示词"}]}`,
     `9. 从默认任务表派单给指定平台池：{"action":"dispatch_sheet","platform":"flow","strictPlatform":false,"qcCriteria":"验收标准(可选)","rowIndices":[0,1]} （platform 可选 muse / flow / vids / dola / vidu）`,
     `10. 质检通过某镜头：{"action":"approve_shot","shotId":"shot_xxx"}`,

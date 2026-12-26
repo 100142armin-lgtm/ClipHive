@@ -1,5 +1,6 @@
 ﻿import React, { useEffect, useRef, useState } from 'react';
 import type { AppState, LogEntry, MotionPreset, Platform } from '../types';
+import { computePlatformSpeeds, formatDuration } from '../utils/time';
 import NativeCaptainPane, { type NativeCaptainHandle } from '../components/NativeCaptainPane';
 
 type BossPreset = { id: string; name: string; url: string; badge: string };
@@ -670,6 +671,41 @@ export default function Commander({
                     <span className="muted">跑 <b style={{ color: 'var(--ok)' }}>{runningCount}</b> · 排 <b>{queuedCount}</b> · 检 <b style={{ color: 'var(--warn)' }}>{reviewCount}</b> · 成 <b style={{ color: 'var(--accent)' }}>{finishedCount}</b></span>
                     {lockedPlatName && <span style={{ color: 'var(--accent)', fontWeight: 700 }}>🔒 {lockedPlatName}</span>}
                   </div>
+                  {(() => {
+                    const spd = computePlatformSpeeds(s);
+                    if (!spd.platforms.length && !spd.qcCount) return null;
+                    const shortName = (id: string) => id === 'flow' ? 'Flow' : id === 'vids' ? 'Vids' : id === 'muse' ? 'Muse' : id === 'dola' ? 'Dola' : id;
+                    return (
+                      <div
+                        style={{
+                          padding: '.34rem .5rem',
+                          borderRadius: '.48rem',
+                          background: 'var(--bg)',
+                          border: '1px solid var(--line)',
+                          fontSize: '.71rem',
+                          lineHeight: 1.5,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                        title="基于本机实测的各平台平均单镜出片耗时与 AI 审片均速（跨会话持续累计）"
+                      >
+                        <div style={{ fontWeight: 700, color: 'var(--accent)', marginBottom: '.12rem' }}>⚡ 各平台实测均速</div>
+                        <div className="row" style={{ gap: '.3rem', flexWrap: 'wrap' }}>
+                          {spd.platforms.map((it) => (
+                            <span key={it.platform} className="tag t-queued" style={{ fontSize: '.68rem', padding: '.05rem .38rem' }}>
+                              {shortName(it.platform)}
+                              {it.videoCount > 0 ? ` 片 ${formatDuration(it.videoAvgMs)}(${it.videoCount})` : ''}
+                              {it.imageCount > 0 ? ` 图 ${formatDuration(it.imageAvgMs)}(${it.imageCount})` : ''}
+                            </span>
+                          ))}
+                          {spd.qcCount > 0 && (
+                            <span className="tag t-approved" style={{ fontSize: '.68rem', padding: '.05rem .38rem' }}>
+                              🧠 审片 {formatDuration(spd.qcAvgMs)}({spd.qcCount})
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {s.accounts.length === 0 ? (
                     <div className="muted" style={{ padding: '1.5rem .5rem', textAlign: 'center', fontSize: '.8rem' }}>暂无队员账号，请到下方「账号管理」添加。</div>
                   ) : (

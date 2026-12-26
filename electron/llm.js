@@ -178,7 +178,7 @@ async function callGeminiNative({ key, base, model, promptText, images = [], med
   const allFiles = [
     ...images.map((p) => (typeof p === 'string' ? { file: p } : p)),
     ...mediaFiles.map((p) => (typeof p === 'string' ? { file: p } : p)),
-  ].filter((x) => x && x.file).slice(0, 4);
+  ].filter((x) => x && x.file).slice(0, 6);
 
   for (const item of allFiles) {
     try {
@@ -594,20 +594,30 @@ function demoDirectFromAssets({ title, script, images = [], langCode = '', segme
  * - 其他 OpenAI 兼容视觉模型自动降级看「960×720 高清四宫格对比图」。
  * 四大一票否决维度：① 人物与场景一致 ② 真人真动 ③ 无物理/方向/道具穿帮 ④ 严格符合老板验收标准 (qcCriteria)
  */
-async function visualQcCheck({ key, base, model, videoFile = '', anchorImage = '', gridImage = '', prompt = '', qcCriteria = '', voiceover = '', hasAnchor = true, fetchFn = fetch }) {
+async function visualQcCheck({ key, base, model, videoFile = '', anchorImage = '', gridImage = '', startFrameFile = '', prompt = '', qcCriteria = '', voiceover = '', hasAnchor = true, stage = 'video', imageFile = '', anchorImages = [], characterProfile = '', fetchFn = fetch }) {
   const keys = parseKeyList(key);
   if (!keys.length) throw new Error('缺少视觉质检所需密钥');
-  return withKeyPool(key, (singleKey) => _visualQcCheckSingle({ key: singleKey, base, model, videoFile, anchorImage, gridImage, prompt, qcCriteria, voiceover, hasAnchor, fetchFn }));
+  return withKeyPool(key, (singleKey) => _visualQcCheckSingle({ key: singleKey, base, model, videoFile, anchorImage, gridImage, startFrameFile, prompt, qcCriteria, voiceover, hasAnchor, stage, imageFile, anchorImages, characterProfile, fetchFn }));
 }
 
-async function _visualQcCheckSingle({ key, base, model, videoFile = '', anchorImage = '', gridImage = '', prompt = '', qcCriteria = '', voiceover = '', hasAnchor = true, fetchFn = fetch }) {
+async function _visualQcCheckSingle({ key, base, model, videoFile = '', anchorImage = '', gridImage = '', startFrameFile = '', prompt = '', qcCriteria = '', voiceover = '', hasAnchor = true, stage = 'video', imageFile = '', anchorImages = [], characterProfile = '', fetchFn = fetch }) {
   const k = String(key || '').trim();
   const isVertex = isVertexNative(base, k);
   const isAiStudio = !isVertex && (/^AIza/i.test(k) || /generativelanguage\.googleapis\.com/i.test(String(base || '')));
   const isGoogle = isVertex || isAiStudio;
   const hasVideo = Boolean(isGoogle && videoFile && fs.existsSync(videoFile) && fs.statSync(videoFile).size <= 8 * 1024 * 1024);
   const hasGrid = Boolean(gridImage && fs.existsSync(gridImage));
-  if (!k || (!hasVideo && !hasGrid)) throw new Error('缺少视觉质检所需密钥或待审视频/对比图');
+  const isImageStage = stage === 'image';
+  const hasImageFile = Boolean(isImageStage && imageFile && fs.existsSync(imageFile));
+  if (!k || (!hasVideo && !hasGrid && !hasImageFile)) throw new Error('缺少视觉质检所需密钥或待审视频/对比图');
+  // 铁面查脸：最多并排 2 张定妆/基准参考图（主角 + 配角/环境），与待审画面逐项比对
+  const anchorList = [anchorImage, ...(Array.isArray(anchorImages) ? anchorImages : [])]
+    .filter((f, i, a) => f && a.indexOf(f) === i)
+    .filter((f) => { try { return fs.existsSync(f) && fs.statSync(f).size <= 3 * 1024 * 1024; } catch { return false; } })
+    .slice(0, 2);
+  const profBlock = String(characterProfile || '').trim()
+    ? `\nFIXED CHARACTER & PROP ASSET SHEET (verify EVERY line against the picture; any mismatch means consistent:false): ${String(characterProfile).trim().slice(0, 1600)}`
+    : '';
 
   const hasAnchorFile = Boolean(anchorImage && fs.existsSync(anchorImage) && fs.statSync(anchorImage).size <= 3 * 1024 * 1024);
   const reqBlock = String(qcCriteria || '').trim()
@@ -617,7 +627,8 @@ async function _visualQcCheckSingle({ key, base, model, videoFile = '', anchorIm
     ? `\nShot intent / scene description: ${String(voiceover).trim().slice(0, 220)}`
     : '';
 
-  const mediaDesc = hasVideo
+  const imageDesc = `You are inspecting ONE generated FIRST-FRAME STILL IMAGE (attached LAST) against the FIXED REFERENCE IMAGE(S) attached first. This is a still image: it can never be judged as a static fake animation, set animated:true. Check composition, anatomy, identity and props with a magnifying-glass eye.`;
+  const mediaDesc = hasImageFile ? imageDesc : hasVideo
     ? `You are inspecting the FULL generated video clip directly${hasAnchorFile ? ' along with the FIXED REFERENCE ANCHOR IMAGE (attached first)' : ''}. Watch the entire video motion from start to end carefully!
 NOTE: This preview video has its audio track intentionally muted for fast visual inspection — NEVER fail a clip for lacking audible sound or voice! Judge spoken lines strictly by visual lip-sync & facial expression ONLY if the current shot's prompt actually includes speaking/dialogue. For multi-shot stories, only check criteria relevant to THIS specific shot (do NOT fail an establishing/outro shot for actions/dialogue scheduled in another shot).`
     : `Look carefully at this 2x2 high-res comparison grid image:
@@ -630,10 +641,10 @@ NOTE: You are inspecting visual frames only (no audio) — NEVER fail for missin
   const qcPrompt = `You are a strict, sharp-eyed AI video quality inspector for a commercial short-video studio.
 ${mediaDesc}
 
-Target video prompt: ${String(prompt || '').slice(0, 400)}${voBlock}${reqBlock}
+Target ${isImageStage ? 'image' : 'video'} prompt: ${String(prompt || '').slice(0, 400)}${voBlock}${profBlock}${reqBlock}
 
 Inspect ALL 4 MANDATORY CRITERIA strictly (ANY single failure MUST set pass: false):
-1. CHARACTER & SCENE CONSISTENCY (consistent): Are ALL main characters/animals/objects consistent (face, hair, age, species, clothing, headcount, setting) with the reference${hasAnchorFile || hasAnchor ? '' : ' across the clip'}, without melted faces, extra limbs/heads, or abrupt morphing?
+1. CHARACTER & SCENE CONSISTENCY (consistent): Are ALL main characters/animals/objects consistent (face, hair, age, species, clothing, headcount, setting) with the reference${hasAnchorFile || hasAnchor ? '' : ' across the clip'}, without melted faces, extra limbs/heads, or abrupt morphing? Run an explicit checklist: face shape/age/gender/skin tone, hairstyle & hair colour, beard, clothing colour/neckline/material, armor/cape/wings count, held infant/props count and hand placement, wet-vs-dry state, background geography. List EVERY mismatch you find in the "mismatches" array.
 2. REAL LIVE-ACTION MOTION (animated — CRITICAL!): Does the subject genuinely animate with lively, natural movement and expressions?
    - IMMEDIATELY FAIL (pass: false, animated: false, score <= 3) if it looks like a frozen static photo or a Ken Burns zoom/pan slideshow!
 3. REALISTIC PHYSICS, DIRECTION & PROP INTEGRITY (physics_ok — CRITICAL!): Actively hunt for AI video bloopers & unnatural physics:
@@ -644,17 +655,21 @@ Inspect ALL 4 MANDATORY CRITERIA strictly (ANY single failure MUST set pass: fal
 4. MATCHES BOSS REQUIREMENTS (matches_requirement): Does the visual action, emotion, aspect ratio, and content faithfully satisfy ALL items in BOSS ACCEPTANCE CRITERIA and the prompt above?
 
 Return ONLY a strict JSON object:
-{"pass": boolean, "score": number (1 to 10), "consistent": boolean, "animated": boolean, "physics_ok": boolean, "matches_requirement": boolean, "reason": "简短中文大白话结论（36字以内，若穿帮请直说具体穿帮点，如「小羊倒着走/数字7悬空未绑牢/文字畸变/静止假动画」）", "revision_note": "If pass is false, concrete English summary of what went wrong; if pass is true, empty string", "rewritten_prompt": "If pass is false, write a CLEAN, complete, self-contained English video generation prompt (40-110 words) that keeps the original creative intent while explicitly fixing the observed blooper without contradicting itself; if pass is true, empty string"}`;
+{"pass": boolean, "score": number (1 to 10), "consistent": boolean, "mismatches": [string], "animated": boolean, "physics_ok": boolean, "matches_requirement": boolean, "reason": "简短中文大白话结论（36字以内，若穿帮请直说具体穿帮点，如「小羊倒着走/数字7悬空未绑牢/文字畸变/静止假动画」）", "revision_note": "If pass is false, concrete English summary of what went wrong; if pass is true, empty string", "rewritten_prompt": "If pass is false, write a CLEAN, complete, self-contained English ${isImageStage ? 'image' : 'video'} generation prompt (40-110 words) that keeps the original creative intent while explicitly fixing the observed blooper without contradicting itself; if pass is true, empty string"}`;
 
   let rawText = '';
-  let usedModel = model || 'gemini-3.5-flash-lite';
+  // 视觉质检不再默认跑在最小号 lite 上：优先标准 Flash（不可用时自动顺延到备用模型）
+  let usedModel = (!model || /lite/i.test(model)) ? 'gemini-3.5-flash' : model;
   let usedBase = base || '';
   const inspectMode = hasVideo ? 'video' : 'grid';
 
+  const hasStartFrame = Boolean(!isImageStage && startFrameFile && fs.existsSync(startFrameFile) && fs.statSync(startFrameFile).size <= 3 * 1024 * 1024);
   if (isGoogle) {
-    const mediaFiles = hasVideo
-      ? [...(hasAnchorFile ? [{ file: anchorImage }] : []), { file: videoFile, mimeType: 'video/mp4' }]
-      : [{ file: gridImage, mimeType: 'image/jpeg' }];
+    const mediaFiles = hasImageFile
+      ? [...anchorList.map((f) => ({ file: f })), { file: imageFile }]
+      : hasVideo
+        ? [...anchorList.map((f) => ({ file: f })), ...(hasStartFrame ? [{ file: startFrameFile }] : []), { file: videoFile, mimeType: 'video/mp4' }]
+        : [{ file: gridImage, mimeType: 'image/jpeg' }];
     const g = await callGeminiNative({ key: k, base, model: usedModel, promptText: qcPrompt, mediaFiles, temperature: 0.1, maxOutputTokens: 2048, fetchFn });
     rawText = g.text;
     usedModel = g.usedModel;
@@ -663,7 +678,7 @@ Return ONLY a strict JSON object:
     // OpenAI / OpenRouter 兼容多模态接口（四宫格图模式）
     const content = [
       { type: 'text', text: qcPrompt },
-      { type: 'image_url', image_url: { url: fileToDataUrl(gridImage) } },
+      { type: 'image_url', image_url: { url: fileToDataUrl(hasImageFile ? imageFile : gridImage) } },
     ];
     const r = await fetchFn(cleanBase(base) + '/chat/completions', {
       method: 'POST',
@@ -677,15 +692,18 @@ Return ONLY a strict JSON object:
 
   const o = extractJson(rawText);
   if (!o) throw new Error('视觉质检返回格式异常：' + String(rawText).slice(0, 120));
-  const animated = o.animated !== undefined ? Boolean(o.animated) : true;
-  const consistent = o.consistent !== undefined ? Boolean(o.consistent) : true;
+  const animated = isImageStage ? true : (o.animated !== undefined ? Boolean(o.animated) : true);
+  const mismatchList = (Array.isArray(o.mismatches) ? o.mismatches : [])
+    .map((x) => String(x || '').trim())
+    .filter((x) => x && !/^(?:none|n\/a|no mismatch(?:es)?|无|没有|无差异)$/i.test(x));
+  const consistent = (o.consistent !== undefined ? Boolean(o.consistent) : true) && mismatchList.length === 0;
   const physicsOk = o.physics_ok !== undefined ? Boolean(o.physics_ok) : (o.physicsOk !== undefined ? Boolean(o.physicsOk) : true);
   const matchesRequirement = o.matches_requirement !== undefined ? Boolean(o.matches_requirement) : (o.matchesRequirement !== undefined ? Boolean(o.matchesRequirement) : true);
   let score = Math.max(1, Math.min(10, Number(o.score) || (o.pass ? 8 : 4)));
   if (!animated) score = Math.min(score, 3);
   if (!physicsOk) score = Math.min(score, 4);
   const rawPass = o.pass !== undefined ? Boolean(o.pass) : score >= 7;
-  const pass = rawPass && consistent && animated && physicsOk && matchesRequirement && score >= 6;
+  const pass = rawPass && consistent && animated && physicsOk && matchesRequirement && score >= 7;
   const fallbackNote = !animated
     ? 'Generate TRUE animated live-action video (NOT a static photo or Ken Burns zoom slideshow): animate clearly visible natural facial expressions, blinking, head movement, and lively motion.'
     : !physicsOk
@@ -702,9 +720,9 @@ Return ONLY a strict JSON object:
     animated,
     physicsOk,
     matchesRequirement,
-    mode: inspectMode,
+    mode: hasImageFile ? 'image' : inspectMode,
     reason: String(o.reason || (!animated ? '静止假动画（画面表情几乎没动）' : !physicsOk ? '检测到物理/动作或道具穿帮' : pass ? '画面连贯真实，无穿帮，符合要求' : '未达质检标准')).slice(0, 96),
-    revisionNote: String(o.revision_note || o.revisionNote || (!pass ? fallbackNote : '')).slice(0, 320),
+    revisionNote: String(((o.revision_note || o.revisionNote || '') + (mismatchList.length && !pass ? ` Mismatches: ${mismatchList.join('; ')}` : '')).trim() || (!pass ? fallbackNote : '')).slice(0, 420),
     rewrittenPrompt,
     usedModel,
     usedBase,
@@ -768,7 +786,7 @@ async function _testSingleVisualKey({ key, base = '', model = '', fetchFn = fetc
     return { ok: true, usedModel: g.usedModel, usedBase: g.usedBase, latencyMs: Date.now() - t0, supportsNativeVideo: true };
   }
 
-  const targetModel = model || 'gpt-4o-mini';
+  const targetModel = String(captainModel || '').trim() || model || 'gpt-4o-mini';
   const r = await fetchFn(cleanBase(base) + '/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${k}`, 'Content-Type': 'application/json' },
@@ -794,32 +812,81 @@ async function _testSingleVisualKey({ key, base = '', model = '', fetchFn = fetc
  * - 零网页拒答、零 DOM 改版风险、直接把本地参考图送进上下文看图导演；
  * - 自动在 404/429/503 时秒切同账号备用模型，确保团队全天候稳定指挥。
  */
-async function nativeCaptainChat({ key, base = '', model = '', systemPrompt = '', messages = [], fetchFn = fetch }) {
-  const keys = parseKeyList(key);
-  if (!keys.length) throw new Error('请先到「设置」填写免费 Google Gemini API Key，即可解锁内置原生队长！');
-  return withKeyPool(key, (singleKey) => _nativeCaptainChatSingle({ key: singleKey, base, model, systemPrompt, messages, fetchFn }));
+/** 对 Google 动态返回的模型列表按总导演能力排序：最新版本 Pro 旗舰 > 标准 Flash > Flash-Lite（绝不把旧版或 lite 排第一） */
+function rankCaptainGeminiModels(models = []) {
+  const score = (id) => {
+    const low = String(id || '').toLowerCase();
+    let s = 0;
+    const vm = /gemini-(\d+(?:\.\d+)?)/.exec(low);
+    const ver = vm ? parseFloat(vm[1]) : 1.0;
+    s += Math.round(ver * 30);
+    if (/\bpro\b|-pro\b/.test(low)) s += 100;
+    else if (/flash-lite|lite/.test(low)) s += 10;
+    else if (/flash/.test(low)) s += 60;
+    if (/preview|exp/.test(low)) s -= 4;
+    if (/thinking|image|tts|audio/.test(low)) s -= 80;
+    return s;
+  };
+  return [...new Set((Array.isArray(models) ? models : []).filter((m) => m && !NON_CHAT_RE.test(m)))].sort((a, b) => score(b) - score(a));
 }
 
-async function _nativeCaptainChatSingle({ key, base = '', model = '', systemPrompt = '', messages = [], fetchFn = fetch }) {
+/** 实时拉取当前 API Key 可用的全部对话模型清单（用于设置页/队长大脑下拉自由切换） */
+async function listAvailableModels({ key, base = '', fetchFn = fetch }) {
+  const keys = parseKeyList(key);
+  const k = keys[0] || String(key || '').trim();
+  if (!k) return [];
+  if (isGoogleGeminiKey(base, k)) {
+    const live = await fetchGeminiNativeModels(k, fetchFn);
+    return rankCaptainGeminiModels(live && live.length ? live : CAPTAIN_PREFER);
+  }
+  const targetBase = cleanBase(base) || (detect(k)?.base) || '';
+  if (!targetBase) return [];
+  const list = await fetchModels(targetBase, k, fetchFn);
+  return Array.isArray(list) ? list : [];
+}
+
+/** 总导演（队长）大脑优先级：旗舰 Pro → 标准 Flash → 最后才救急用 flash-lite；最近一次可用模型缓存 20 分钟，过期后重新从旗舰开始探测 */
+const CAPTAIN_PREFER = ['gemini-3.5-pro', 'gemini-3-pro', 'gemini-2.5-pro', 'gemini-3.5-flash', 'gemini-3-flash', 'gemini-2.5-flash', 'gemini-3.5-flash-lite'];
+const _captainGood = new Map();
+
+function captainModelCandidates(key, pinned = '', fallbackModel = '') {
+  const head = String(key || '').slice(0, 14);
+  const good = _captainGood.get(head);
+  const explicit = String(pinned || '').trim();
+  // 若调用方显式传了非 lite 主力模型且未指定 pinned，也纳入优先队列（兼容旧调用与单测）
+  const fb = (!explicit && fallbackModel && !/lite/i.test(fallbackModel)) ? [String(fallbackModel).trim()] : [];
+  const lead = explicit
+    ? [explicit]
+    : (good && Date.now() - good.at < 20 * 60 * 1000 ? [good.model] : []);
+  return [...lead, ...fb, ...CAPTAIN_PREFER].filter((v, i, a) => v && !NON_CHAT_RE.test(v) && a.indexOf(v) === i);
+}
+
+async function nativeCaptainChat({ key, base = '', model = '', captainModel = '', systemPrompt = '', messages = [], fetchFn = fetch }) {
+  const keys = parseKeyList(key);
+  if (!keys.length) throw new Error('请先到「设置」填写免费 Google Gemini API Key，即可解锁内置原生队长！');
+  return withKeyPool(key, (singleKey) => _nativeCaptainChatSingle({ key: singleKey, base, model, captainModel, systemPrompt, messages, fetchFn }));
+}
+
+async function _nativeCaptainChatSingle({ key, base = '', model = '', captainModel = '', systemPrompt = '', messages = [], fetchFn = fetch }) {
   const k = String(key || '').trim();
   if (!k) throw new Error('请先到「设置」填写免费 Google Gemini API Key，即可解锁内置原生队长！');
   const cleanMsgs = (Array.isArray(messages) ? messages : [])
     .filter((m) => m && (String(m.text || '').trim() || (Array.isArray(m.images) && m.images.length)))
-    .slice(-18);
+    .slice(-32);
   if (!cleanMsgs.length) throw new Error('对话内容不能为空');
 
   if (isGoogleGeminiKey(base, k)) {
     const hosts = resolveGeminiHosts(base, k);
-    const candidates = [model, 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3-flash', 'gemini-2.5-flash'].filter((v, i, a) => v && !NON_CHAT_RE.test(v) && a.indexOf(v) === i);
+    const candidates = captainModelCandidates(k, captainModel, model);
     const contents = [];
     for (const m of cleanMsgs) {
       const parts = [];
       if (String(m.text || '').trim()) parts.push({ text: String(m.text) });
       for (const img of (m.images || []).slice(0, 4)) {
         try {
-          if (img && fs.existsSync(img) && fs.statSync(img).size <= 4 * 1024 * 1024) {
-            const ext = path.extname(img).toLowerCase();
-            const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+          const ext = path.extname(String(img || '')).toLowerCase();
+          if (img && /^\.(?:png|jpe?g|webp|gif)$/i.test(ext) && fs.existsSync(img) && fs.statSync(img).size <= 4 * 1024 * 1024) {
+            const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
             parts.push({ inlineData: { mimeType, data: fs.readFileSync(img).toString('base64') } });
           }
         } catch { /* skip unreadable */ }
@@ -843,7 +910,7 @@ async function _nativeCaptainChatSingle({ key, base = '', model = '', systemProm
         const payload = {
           ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
           contents,
-          generationConfig: { temperature: 0.4, maxOutputTokens: 4096 },
+          generationConfig: { temperature: 0.4, maxOutputTokens: 16384 },
         };
         const bodyStr = JSON.stringify(payload);
         let r = await fetchFn(baseUrl, {
@@ -862,6 +929,7 @@ async function _nativeCaptainChatSingle({ key, base = '', model = '', systemProm
           const j = await r.json();
           const respParts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
           const text = respParts.filter((p) => !p.thought).map((p) => p.text || '').join('') || respParts.map((p) => p.text || '').join('');
+          _captainGood.set(k.slice(0, 14), { model: mName, at: Date.now() });
           return { ok: true, text: text.trim(), usedModel: mName, usedBase: host };
         }
         lastStatus = r.status;
@@ -873,7 +941,7 @@ async function _nativeCaptainChatSingle({ key, base = '', model = '', systemProm
           const hintMatch = lastTxt.match(/models\/(gemini-[a-z0-9._-]+)/i);
           if (hintMatch && hintMatch[1] && !tried.has(hintMatch[1])) queue.unshift(hintMatch[1]);
           const live = await fetchGeminiNativeModels(k, fetchFn);
-          if (live) for (const lm of live.slice(0, 6)) if (!tried.has(lm)) queue.push(lm);
+          if (live) for (const lm of rankCaptainGeminiModels(live).slice(0, 8)) if (!tried.has(lm)) queue.push(lm);
         }
         if (r.status === 401 || r.status === 403) break;
       }
@@ -888,11 +956,11 @@ async function _nativeCaptainChatSingle({ key, base = '', model = '', systemProm
   }
 
   // OpenAI / DeepSeek / OpenRouter 兼容对话接口
-  const targetModel = model || 'gpt-4o-mini';
+  const targetModel = String(captainModel || '').trim() || model || 'gpt-4o-mini';
   const oaMsgs = [];
   if (systemPrompt) oaMsgs.push({ role: 'system', content: systemPrompt });
   for (const m of cleanMsgs) {
-    const imgs = (m.images || []).filter((f) => f && fs.existsSync(f)).slice(0, 3);
+    const imgs = (m.images || []).filter((f) => f && /\.(?:png|jpe?g|webp|gif)$/i.test(String(f)) && fs.existsSync(f)).slice(0, 3);
     if (imgs.length && m.role === 'user') {
       const content = [];
       if (String(m.text || '').trim()) content.push({ type: 'text', text: String(m.text) });
@@ -909,7 +977,7 @@ async function _nativeCaptainChatSingle({ key, base = '', model = '', systemProm
   const r = await fetchFn(cleanBase(base) + '/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${k}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: targetModel, max_tokens: 3000, temperature: 0.4, messages: oaMsgs }),
+    body: JSON.stringify({ model: targetModel, max_tokens: 6000, temperature: 0.4, messages: oaMsgs }),
   });
   if (!r.ok) throw new Error(formatHttpError(r.status, targetModel, await r.text().catch(() => '')));
   const j = await r.json();
@@ -970,7 +1038,8 @@ Return ONLY a valid JSON object:
 }`;
 
   let rawText = '';
-  let usedModel = model || 'gemini-3.5-flash-lite';
+  // 视觉质检不再默认跑在最小号 lite 上：优先标准 Flash（不可用时自动顺延到备用模型）
+  let usedModel = (!model || /lite/i.test(model)) ? 'gemini-3.5-flash' : model;
   if (isGoogle) {
     const ext = path.extname(mediaFile).toLowerCase();
     const mimeType = isVideo
@@ -1043,7 +1112,10 @@ async function _rewritePromptSingle({ key, base, model, originalPrompt, feedback
   const mediaWord = stage === 'image' ? 'image' : 'video';
   const taskDesc = mode === 'sanitize'
     ? `The previous ${mediaWord} prompt was blocked by the platform's safety/content policy filter (${String(feedback || 'policy filter').slice(0, 180)}).
-Rewrite it into a 100% policy-safe, family-friendly, uplifting English cinematic ${mediaWord} prompt that preserves the exact core story, characters, lighting, and visual emotion while removing any wording that could be misread as danger, harm, violence, accidents, or policy violations.`
+Rewrite it into a 100% policy-safe, family-friendly, uplifting English cinematic ${mediaWord} prompt that preserves the exact core story, main adult characters, lighting, and visual emotion while STRICTLY removing/softening common AI video safety triggers:
+- Replace words like "blood / blood-red / crimson / drowning / falling / terror / crying / tears / screaming / dying" with safe cinematic visual equivalents (e.g. "deep sunset-amber rushing river", "dramatic rainstorm", "heartfelt emotional relief", "gentle glistening eyes").
+- Avoid explicit depictions of infants/babies/minors in distress or danger (if an infant/baby is mentioned, soften to "warm glowing swaddled bundle of light" or focus framing on the adult characters and golden props).
+- Return ONLY raw plain English prose (NO JSON, NO curly braces, NO markdown fences, NO quotes).`
     : `The boss reviewed the generated ${mediaWord} and gave revision feedback (often in Chinese):
 "${String(feedback || '').slice(0, 500)}"
 Rewrite the prompt from scratch into ONE clean, self-contained, vivid, POSITIVE English cinematic ${mediaWord} prompt that fully satisfies the boss's feedback.
@@ -1095,8 +1167,16 @@ Return ONLY the final rewritten English prompt text (no quotes, no markdown fenc
   rewritten = String(rewritten || '')
     .replace(/^```[a-z]*\s*/i, '')
     .replace(/```\s*$/i, '')
-    .replace(/^["'“”]+|["'“”]+$/g, '')
     .trim();
+  // 防模型擅自包一层 JSON 外壳（如 {"prompt": "..."}），自动剥离还原纯英文提示词
+  if (rewritten.startsWith('{')) {
+    const parsedObj = extractJson(rewritten);
+    const unwrapped = parsedObj && (parsedObj.prompt || parsedObj.rewritten_prompt || parsedObj.video_prompt || parsedObj.image_prompt || parsedObj.text);
+    if (typeof unwrapped === 'string' && unwrapped.trim().length >= 16) {
+      rewritten = unwrapped.trim();
+    }
+  }
+  rewritten = rewritten.replace(/^["'“”]+|["'“”]+$/g, '').trim();
   if (rewritten.length < 20) throw new Error('改写结果过短');
   return { ok: true, prompt: rewritten, usedModel };
 }
@@ -1233,7 +1313,8 @@ Return ONLY valid JSON:
   ]
 }`;
     let rawText = '';
-    let usedModel = model || 'gemini-3.5-flash-lite';
+    // 视觉质检不再默认跑在最小号 lite 上：优先标准 Flash（不可用时自动顺延到备用模型）
+  let usedModel = (!model || /lite/i.test(model)) ? 'gemini-3.5-flash' : model;
     if (isGoogleGeminiKey(base, k)) {
       const g = await callGeminiNative({
         key: k, base, model: usedModel, promptText, temperature: 0.55, maxOutputTokens: 4096, fetchFn,
@@ -1267,4 +1348,4 @@ Return ONLY valid JSON:
   });
 }
 
-module.exports = { PROVIDERS, detect, parseKeyList, clearKeyCooldowns, fetchModels, pickModel, resolve, storyboard, directFromAssets, demoDirectFromAssets, parseStoryboard, visualQcCheck, testVisualKey, nativeCaptainChat, reversePromptFromMedia, fissionReversePrompts, locateUiElementByVision, rewritePromptForRevision, alignSubtitlesWithAudio, formatHttpError };
+module.exports = { PROVIDERS, detect, parseKeyList, clearKeyCooldowns, fetchModels, pickModel, resolve, listAvailableModels, rankCaptainGeminiModels, captainModelCandidates, storyboard, directFromAssets, demoDirectFromAssets, parseStoryboard, visualQcCheck, testVisualKey, nativeCaptainChat, reversePromptFromMedia, fissionReversePrompts, locateUiElementByVision, rewritePromptForRevision, alignSubtitlesWithAudio, formatHttpError };

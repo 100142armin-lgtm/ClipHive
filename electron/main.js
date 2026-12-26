@@ -625,6 +625,63 @@ async function refreshAccountQuota(id) {
 function setupIpc() {
   const h = (name, fn) => ipcMain.handle(name, async (_e, ...a) => fn(...a));
   h('state', () => engine.snapshot());
+  h('app:quit', () => { setTimeout(() => app.quit(), 120); });
+  const validateBaseUrl = (u) => {
+    const s = String(u || '').trim();
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) throw new Error('自定义 API Base URL 必须以 http:// 或 https:// 开头');
+    return s;
+  };
+  h('llm:listModels', async (opt = {}) => {
+    const useCap = opt && opt.target === 'captain' && engine.state.settings.captainLlm && engine.state.settings.captainLlm.key;
+    const cfg = useCap ? engine.state.settings.captainLlm : engine.state.settings.llm;
+    const key = (opt && opt.key) || (cfg && cfg.key ? dec(cfg.key) : '');
+    const base = validateBaseUrl((opt && opt.base) || (cfg && cfg.base) || '');
+    if (!key) return [];
+    return llm.listAvailableModels({ key, base, fetchFn: appFetch });
+  });
+  h('captain:saveLlm', (c) => {
+    if (!c || !String(c.key || '').trim()) {
+      engine.setSettings({ captainLlm: null });
+      return;
+    }
+    const base = validateBaseUrl(c.base);
+    const keys = llm.parseKeyList(c.key);
+    engine.setSettings({ captainLlm: { provider: String(c.provider || '').slice(0, 40), base, model: String(c.model || '').slice(0, 120), key: enc(keys.join('\n')), keyCount: Math.max(1, keys.length) } });
+  });
+  h('captain:clearLlm', () => { engine.setSettings({ captainLlm: null }); });
+  const captainHistoryFile = () => path.join(engine.dataDir, 'captain_history.json');
+  h('captain:getHistory', () => {
+    try {
+      const f = captainHistoryFile();
+      if (!fs.existsSync(f)) return [];
+      const arr = JSON.parse(fs.readFileSync(f, 'utf8'));
+      return Array.isArray(arr) ? arr.slice(-80) : [];
+    } catch { return []; }
+  });
+  h('captain:saveHistory', (list = []) => {
+    try {
+      const safe = (Array.isArray(list) ? list.slice(-80) : [])
+        .filter((m) => m && typeof m === 'object')
+        .map((m) => ({
+          id: String(m.id || '').slice(0, 64),
+          role: ['user', 'assistant', 'system'].includes(m.role) ? m.role : 'user',
+          text: String(m.text || '').slice(0, 40000),
+          images: Array.isArray(m.images) ? m.images.filter((x) => typeof x === 'string' && x.length < 1024).slice(0, 6) : undefined,
+          at: Number.isFinite(Number(m.at)) ? Number(m.at) : Date.now(),
+          model: m.model ? String(m.model).slice(0, 80) : undefined,
+          executed: Array.isArray(m.executed) ? m.executed.map((x) => String(x || '').slice(0, 2000)).slice(0, 20) : undefined,
+          hasCmd: m.hasCmd ? true : undefined,
+        }));
+      fs.mkdirSync(engine.dataDir, { recursive: true });
+      fs.writeFileSync(captainHistoryFile(), JSON.stringify(safe), 'utf8');
+    } catch { /* ignore */ }
+    return true;
+  });
+  h('captain:clearHistory', () => {
+    try { const f = captainHistoryFile(); if (fs.existsSync(f)) fs.unlinkSync(f); } catch { /* ignore */ }
+    return true;
+  });
   h('platforms', () => PLATFORMS);
   h('motion:list', () => motionPresets.listPresets(engine.state.settings.customMotionPresets || []));
   h('motion:saveCustom', (rawText = '') => {
@@ -769,8 +826,15 @@ function setupIpc() {
   h('shot:approve', (id) => engine.approve(id));
   h('shot:reject', (id, c) => engine.reject(id, c));
   h('shot:retry', (id) => engine.retryFailed(id));
+  h('shot:retryNoImage', (id) => engine.retryWithoutImage(id));
   h('shot:edit', (id, patch) => engine.editShot(id, patch));
-  h('settings:set', (p) => { engine.setSettings(p); if (p.mode) engine.driver = p.mode === 'real' ? realDriver : demoDriver; });
+  h('settings:set', (p) => {
+    if (!p || typeof p !== 'object') return;
+    // 敏感凭据字段只能通过专属加密 IPC（llm:save / captain:saveLlm / gdrive:* / api:refreshPairCode）写入
+    const { llm: _llm, captainLlm: _cap, gdrive: _gd, apiToken: _tok, pairCode: _pair, ...safePatch } = p;
+    engine.setSettings(safePatch);
+    if (safePatch.mode) engine.driver = safePatch.mode === 'real' ? realDriver : demoDriver;
+  });
   h('llm:detect', async (key) => llm.resolve(key, appFetch));
   h('llm:storyboard', async (topic) => {
     const c = engine.state.settings.llm;
@@ -1287,6 +1351,32 @@ function setupIpc() {
       } catch { /* ignore sheet fetch error in briefing */ }
     }
     const activeMotion = motionPresets.getPreset(engine.state.settings.motionPreset, engine.state.settings.customMotionPresets);
+    // 扫描最近已导出的本地首帧图（cloudFolder 与 exports 目录），让队长直接精准引用 S01~S08.png 逐镜转视频
+    const recentAssets = [];
+    const seenAssets = new Set();
+    const scanImgDir = (dir) => {
+      try {
+        if (!dir || !fs.existsSync(dir)) return;
+        const ents = fs.readdirSync(dir, { withFileTypes: true })
+          .filter((d) => d.isFile() && /\.(?:png|jpe?g|webp)$/i.test(d.name))
+          .map((d) => {
+            const full = path.join(dir, d.name);
+            let mt = 0;
+            try { mt = fs.statSync(full).mtimeMs; } catch { /* ignore */ }
+            return { full, name: d.name, mt };
+          })
+          .sort((a, b) => b.mt - a.mt);
+        for (const it of ents) {
+          if (!seenAssets.has(it.name)) {
+            seenAssets.add(it.name);
+            recentAssets.push(it.full);
+          }
+          if (recentAssets.length >= 24) break;
+        }
+      } catch { /* ignore */ }
+    };
+    scanImgDir(engine.state.settings.cloudFolder || '');
+    scanImgDir(path.join(engine.dataDir, 'exports'));
     return commander.buildBriefing({
       pools: engine.quotas(),
       accounts: engine.snapshot().accounts,
@@ -1297,6 +1387,8 @@ function setupIpc() {
       lockedPlatform: engine.state.settings.lockedPlatform || '',
       teamSop: engine.state.settings.teamSop || '',
       motionPresetLine: motionPresets.briefingLine(activeMotion),
+      scriptBible: engine.state.settings.scriptBible || '',
+      recentAssets,
     });
   };
 
@@ -1309,12 +1401,15 @@ function setupIpc() {
     const remoteLines = [];
     for (const line of lines) {
       const cleaned = line.replace(/^file:\/\/\/?/i, '').replace(/^["']|["']$/g, '').trim();
-      if (cleaned && !/^https?:\/\//i.test(cleaned) && fs.existsSync(cleaned) && fs.statSync(cleaned).isFile()) {
+      const isAllowedImg = /\.(?:png|jpe?g|webp|bmp|gif)$/i.test(cleaned);
+      if (cleaned && !/^https?:\/\//i.test(cleaned) && isAllowedImg && fs.existsSync(cleaned)) {
+        const st = fs.statSync(cleaned);
+        if (!st.isFile() || st.size > 25 * 1024 * 1024) continue;
         fs.mkdirSync(destDir, { recursive: true });
         const target = path.join(destDir, `${localFiles.length}_${path.basename(cleaned)}`);
         fs.copyFileSync(cleaned, target);
         localFiles.push(target);
-      } else {
+      } else if (/^https?:\/\//i.test(line)) {
         remoteLines.push(line);
       }
     }
@@ -1511,21 +1606,21 @@ function setupIpc() {
           activityLog && activityLog.add('info', 'commander', summary);
           results.push(`🔍 ${summary}\n${lines.join('\n')}${recentErrs.length ? `\n最近异常：\n${recentErrs.join('\n')}` : '\n最近无异常报错。'}`);
         } else if (act.action === 'reassign_pool') {
-          const r = engine.reassignPool({ fromPlatform: act.fromPlatform || '', toPlatform: act.toPlatform || '', titleContains: act.titleContains || '' });
+          const r = engine.reassignPool({ fromPlatform: act.fromPlatform || '', toPlatform: act.toPlatform || '', titleContains: act.titleContains || '', force: Boolean(act.force) });
           let m;
           if (r.blockedByLock) {
             m = `已拦截跨池转单：老板已开启平台硬锁（仅限 [${r.lockedName}]），禁止转往 [${r.toName}] 池`;
           } else if (r.movedProjects > 0) {
-            m = `跨池急救转单：已将 ${r.movedProjects} 个项目（${r.movedShots} 个镜头）转派到 [${r.toName}] 池开始执行${r.skippedStrict ? `（另有 ${r.skippedStrict} 条指定单平台项目受硬锁保护未转）` : ''}`;
+            m = `跨池急救转单：原池已无可用额度账号，已将 ${r.movedProjects} 个项目（${r.movedShots} 个镜头）转派到 [${r.toName}] 池接力继续执行${r.skippedStrict ? `（另有 ${r.skippedStrict} 条指定单平台项目受硬锁保护未转）` : ''}`;
           } else if (r.skippedStrict > 0) {
             m = `已拦截转单：来源池中 ${r.skippedStrict} 条任务均被老板指定锁死原平台，禁止私自转池`;
-          } else if (r.skippedMixed > 0) {
-            m = `已拦截转单：来源池中 ${r.skippedMixed} 条多镜头长片已拍完前段（为保人物一致禁止半路拆池），请勿重复调用 reassign_pool，直接向老板汇报排查原池`;
+          } else if (r.skippedHasCredits > 0 || r.skippedMixed > 0) {
+            m = `已拦截提前跨池：来源池（${act.fromPlatform || '原池'}）仍有可用额度账号可继续在本平台轮询接力，仅当该平台全部账号积分耗尽无号可接力时才切换其他平台`;
           } else {
             m = `没有可迁移的排队/失败任务（来源池：${act.fromPlatform || '不限'}）`;
           }
           activityLog && activityLog.add(r.movedProjects > 0 ? 'ok' : 'warn', 'commander', m);
-          results.push(`${r.blockedByLock || r.skippedStrict ? '🔒' : r.movedProjects > 0 ? '🔀' : 'ℹ️'} ${m}`);
+          results.push(`${r.blockedByLock || r.skippedStrict || r.skippedHasCredits ? '🔒' : r.movedProjects > 0 ? '🔀' : 'ℹ️'} ${m}`);
         } else if (act.action === 'toggle_account') {
           const target = engine.state.accounts.find((x) => (act.email && x.email.toLowerCase() === String(act.email).toLowerCase()) || (act.id && x.id === act.id));
           if (!target) throw new Error('未找到队员账号：' + (act.email || act.id));
@@ -1575,20 +1670,50 @@ function setupIpc() {
           const m = `已回写表格 ${r.range} →「${r.value}」`;
           activityLog && activityLog.add('ok', 'commander', m);
           results.push(`✅ ${m}`);
+        } else if (act.action === 'save_script') {
+          const scriptText = String(act.script || act.content || act.text || '').trim().slice(0, 20000);
+          if (!scriptText) throw new Error('save_script 缺少剧本内容');
+          engine.setSettings({ scriptBible: scriptText });
+          const m = `📌 已将定稿剧本锁定至「剧本圣经」（共 ${scriptText.length} 字），后续所有分镜生图、转视频与审片均永久以此为准`;
+          activityLog && activityLog.add('ok', 'commander', m);
+          results.push(m);
         } else if (act.action === 'create_story') {
           const globalLock = engine.state.settings.lockedPlatform || '';
           const strictPlatform = Boolean(act.strictPlatform || globalLock);
-          const pf = preflightPlatform(act.platform || globalLock || 'flow', strictPlatform);
+          const wantWithImage = Boolean(act.withImage || act.with_image);
+          // Google Vids 仅支持视频、不支持单生静图；当请求「先全镜生首帧图再转视频」时，自由模式下自动优先走支持免费生图的 Flow / Muse 池
+          let reqPlat = act.platform || globalLock || 'flow';
+          if (wantWithImage && reqPlat === 'vids' && !strictPlatform) {
+            const imgPool = engine.quotas().find((q) => ['flow', 'muse'].includes(q.platform) && q.adapterReady && q.usable > 0);
+            if (imgPool) reqPlat = imgPool.platform;
+          }
+          const pf = preflightPlatform(reqPlat, strictPlatform);
           if (!pf.ok) {
             activityLog && activityLog.add('warn', 'commander', pf.reason);
             results.push(`🔒 ${pf.reason}`);
             continue;
           }
           const platform = pf.platform;
+          if (wantWithImage && platform === 'vids') {
+            const msgV = 'Google Vids 暂不支持独立生成首帧静图，请切换至 Google Flow（免费生图）或 Muse AI，或改为直接传入现成首帧图拍视频';
+            activityLog && activityLog.add('warn', 'commander', msgV);
+            results.push(`⚠️ ${msgV}`);
+            continue;
+          }
           const qcCriteria = String(act.qcCriteria || act.qc_criteria || act.requirements || '').trim();
+          const characterProfile = String(act.characterProfile || act.character_profile || '').trim();
           const title = String(act.title || `串联成片-${Date.now().toString(36).slice(-4)}`).trim();
           const rawShots = Array.isArray(act.shots) ? act.shots : [];
           if (!rawShots.length) throw new Error('create_story 缺少 shots 镜头列表');
+          // 防重复建单护栏：队列中已有同名未完成项目时直接拦截，彻底杜绝双倍烧额度！
+          const dupStory = !act.allowDuplicate ? engine.findActiveDuplicate(title) : null;
+          if (dupStory) {
+            const doneCnt = dupStory.shots.filter((sh) => sh.status === 'approved').length;
+            const m = `已拦截重复建单：「${title}」已在队列中推进（当前 ${doneCnt}/${dupStory.shots.length} 镜），绝不重复创建浪费额度！如需重拍请先用 clear_projects 删除旧任务`;
+            activityLog && activityLog.add('warn', 'commander', m);
+            results.push(`🛡️ ${m}`);
+            continue;
+          }
           const rawAnchor = act.anchorImageUrl || act.anchor_image_url || act.imageUrl || act.image_url || (Array.isArray(act.images) ? act.images.join('\n') : '');
           let anchorFiles = [];
           if (String(rawAnchor || '').trim()) {
@@ -1601,7 +1726,8 @@ function setupIpc() {
           const builtShots = [];
           for (let i = 0; i < rawShots.length; i++) {
             const sh = rawShots[i] || {};
-            const prompt = String(sh.prompt || sh.video_prompt || sh.videoPrompt || sh.voiceover || '').trim();
+            const imgPrompt = String(sh.image_prompt || sh.imagePrompt || sh.prompt || sh.video_prompt || sh.videoPrompt || sh.voiceover || '').trim();
+            const vidPrompt = String(sh.video_prompt || sh.videoPrompt || sh.prompt || sh.image_prompt || sh.imagePrompt || sh.voiceover || '').trim();
             let shotImg = '';
             const rawShImg = sh.imageUrl || sh.image_url || sh.imagePath || sh.image || '';
             if (String(rawShImg || '').trim()) {
@@ -1609,12 +1735,12 @@ function setupIpc() {
               const sFiles = await resolveCommanderImages(String(rawShImg).trim(), destDir);
               shotImg = sFiles[0] || '';
             }
-            const firstImg = shotImg || (i === 0 ? (anchorFiles[0] || '') : '');
-            const useTail = sh.useTailFrame !== undefined ? Boolean(sh.useTailFrame) : (i > 0 && !shotImg);
+            const firstImg = shotImg || (i === 0 ? (anchorFiles[0] || '') : (wantWithImage ? (anchorFiles[0] || '') : ''));
+            const useTail = wantWithImage ? false : (sh.useTailFrame !== undefined ? Boolean(sh.useTailFrame) : (i > 0 && !shotImg));
             builtShots.push({
               voiceover: sh.voiceover || `${title} 第${i + 1}段`,
-              image_prompt: prompt,
-              video_prompt: prompt || 'Natural cinematic continuation, exact same character face, clothing and scene.',
+              image_prompt: imgPrompt,
+              video_prompt: vidPrompt || 'Natural cinematic continuation, exact same character face, clothing and scene.',
               duration: sh.duration || '8s',
               sourceImage: firstImg,
               anchorImage: anchorFiles[0] || firstImg || '',
@@ -1624,15 +1750,17 @@ function setupIpc() {
           const ids = engine.createProjects([{
             title,
             platform,
-            withImage: false,
+            withImage: wantWithImage,
             lockPlatform: true,
             strictPlatform,
+            characterProfile,
             qcCriteria,
             sourceImages: anchorFiles,
             shots: builtShots,
-          }], { platform, withImage: false, lockPlatform: true, strictPlatform });
+          }], { platform, withImage: wantWithImage, lockPlatform: true, strictPlatform });
           if (ids.length && engine.paused) engine.setPaused(false);
-          const m = `${pf.note ? pf.note + '；' : ''}队长串联建片：「${title}」（共 ${builtShots.length} 个镜头，锁死 [${byId(platform)?.name || platform}] 池，自动尾帧接力${anchorFiles.length ? ` + ${anchorFiles.length}张人物基准原图锁脸` : ''}${qcCriteria ? ` + 已绑定老板验收标准` : ''}）`;
+          const modeDesc = wantWithImage ? '先全镜生首帧图→过图自动原地图转视频一条龙' : '自动尾帧/首帧接力';
+          const m = `${pf.note ? pf.note + '；' : ''}队长串联建片：「${title}」（共 ${builtShots.length} 个镜头，锁死 [${byId(platform)?.name || platform}] 池，${modeDesc}${anchorFiles.length ? ` + ${anchorFiles.length}张人物基准原图锁脸` : ''}${characterProfile ? ' + 已注入固定人物资产铁面审片' : ''}${qcCriteria ? ' + 已绑定老板验收标准' : ''}）`;
           activityLog && activityLog.add('ok', 'commander', m);
           results.push(`🎬 ${m}`);
         } else if (act.action === 'create_jobs') {
@@ -1651,9 +1779,18 @@ function setupIpc() {
           if (!list.length) throw new Error('create_jobs 缺少 jobs 任务列表');
           const prepared = [];
           const imgFails = [];
+          const dupSkipped = [];
+          const batchTitles = new Set();
           for (let i = 0; i < list.length; i++) {
             const j = list[i] || {};
             const title = String(j.title || `总指挥任务-${i + 1}`).trim();
+            const normT = title.toLowerCase();
+            const dupJob = !act.allowDuplicate ? (batchTitles.has(normT) || engine.findActiveDuplicate(title)) : null;
+            if (dupJob) {
+              dupSkipped.push(title);
+              continue;
+            }
+            batchTitles.add(normT);
             const prompt = String(j.prompt || j.image_prompt || j.imagePrompt || j.video_prompt || j.videoPrompt || j.voiceover || '').trim();
             const itemMedia = String(j.mediaType || j.media_type || j.type || j.stage || batchMedia || '').toLowerCase();
             const isImageOnly = itemMedia === 'image' || itemMedia === 'img' || itemMedia === 'photo' || itemMedia === 'picture';
@@ -1697,9 +1834,10 @@ function setupIpc() {
           const imgOnlyCnt = prepared.filter((p) => p.imageOnly).length;
           const kindLabel = imgOnlyCnt === prepared.length && imgOnlyCnt > 0 ? '纯生图' : imgOnlyCnt > 0 ? `图文混合(含${imgOnlyCnt}张图)` : '视频';
           const pauseHint = engine.paused ? '（注意：当前队列处于手动暂停状态，点顶部「▶ 继续开工」或下令 pause_queue:false 即可开跑）' : '';
-          const m = `${pf.note ? pf.note + '；' : ''}队长自由派单（${kindLabel}）：已校验参考图（${withImgCount}/${prepared.length} 条带参考原图），已把 ${ids.length} 条任务交给 [${byId(platform)?.name || platform}] 队员池${batchQcCriteria ? '（已绑定老板验收标准）' : ''}${pauseHint}${imgFails.length ? `（另有 ${imgFails.length} 条因图片下载失败未派单）` : ''}`;
-          activityLog && activityLog.add(ids.length ? 'ok' : 'error', 'commander', m, imgFails.join('\n'));
-          results.push(`${ids.length ? '✅' : '❌'} ${m}${imgFails.length ? '\n失败明细：\n- ' + imgFails.join('\n- ') : ''}`);
+          const dupNote = dupSkipped.length ? `（已自动拦截 ${dupSkipped.length} 条队列中已存在的同名重复单，避免双倍烧额度）` : '';
+          const m = `${pf.note ? pf.note + '；' : ''}队长自由派单（${kindLabel}）：已校验参考图（${withImgCount}/${prepared.length} 条带参考原图），已把 ${ids.length} 条任务交给 [${byId(platform)?.name || platform}] 队员池${batchQcCriteria ? '（已绑定老板验收标准）' : ''}${pauseHint}${dupNote}${imgFails.length ? `（另有 ${imgFails.length} 条因图片下载失败未派单）` : ''}`;
+          activityLog && activityLog.add(ids.length ? 'ok' : (dupSkipped.length && !imgFails.length ? 'warn' : 'error'), 'commander', m, imgFails.join('\n'));
+          results.push(`${ids.length ? '✅' : (dupSkipped.length && !imgFails.length ? '🛡️' : '❌')} ${m}${imgFails.length ? '\n失败明细：\n- ' + imgFails.join('\n- ') : ''}`);
         } else if (act.action === 'dispatch_sheet') {
           const url = act.sheetUrl || engine.state.settings.sheetUrl;
           if (!url) throw new Error('工作台尚未填写 Google 表格链接');
@@ -1841,18 +1979,22 @@ function setupIpc() {
   };
   h('commander:execute', (actions = []) => executeCommanderActions(actions));
   h('commander:nativeChat', async ({ messages = [], autoExec = null } = {}) => {
-    const c = engine.state.settings.llm;
+    // 队长大脑优先使用「独立队长大脑配置（可配 GPT/Claude/DeepSeek/独立模型）」，未配时复用主 Gemini Key 并自动挑最强旗舰 Pro/Flash（绝不永久降级锁死在 flash-lite！）
+    const capCfg = engine.state.settings.captainLlm;
+    const useDedicated = Boolean(capCfg && capCfg.key);
+    const c = useDedicated ? capCfg : engine.state.settings.llm;
     if (!c || !c.key) throw new Error('尚未配置免费 Google Gemini API Key，请先到「设置」粘贴 Key 即可使用内置原生队长！');
+    const captainModel = useDedicated ? (capCfg.model || '') : (engine.state.settings.captainModel || '');
     const systemPrompt = await buildLiveBriefing();
     const res = await llm.nativeCaptainChat({
       key: dec(c.key),
       base: c.base,
-      model: c.model,
+      model: useDedicated ? (capCfg.model || '') : '',
+      captainModel,
       systemPrompt,
       messages,
       fetchFn: appFetch,
     });
-    if (res.usedModel && res.usedModel !== c.model) { c.model = res.usedModel; engine.save(); }
     if (res.usedBase && res.usedBase !== c.base && /^AQ\./.test(dec(c.key))) { c.base = res.usedBase; engine.save(); }
 
     const parsed = commander.extractCommanderCommands(res.text);
@@ -1873,7 +2015,8 @@ function setupIpc() {
           const res2 = await llm.nativeCaptainChat({
             key: dec(c.key),
             base: c.base,
-            model: c.model,
+            model: useDedicated ? (capCfg.model || '') : '',
+            captainModel,
             systemPrompt: await buildLiveBriefing(),
             messages: nextMsgs,
             fetchFn: appFetch,
@@ -2113,23 +2256,29 @@ if (!gotLock) {
         incidentBuf.push(inc);
         if (!incidentTimer) incidentTimer = setTimeout(flushIncidents, 12000);
       },
-      visualQcFn: async ({ videoFile, anchorImage, gridImage, prompt, qcCriteria, voiceover, hasAnchor }) => {
+      visualQcFn: async ({ stage = 'video', imageFile = '', videoFile = '', startFrameFile = '', anchorImage = '', anchorImages = [], gridImage = '', prompt = '', characterProfile = '', qcCriteria = '', voiceover = '', hasAnchor = false }) => {
         const c = engine.state.settings.llm;
         if (!c || !c.key) throw new Error('尚未配置 Google / 视觉 API Key');
         const res = await llm.visualQcCheck({
           key: dec(c.key),
           base: c.base,
           model: c.model,
+          stage,
+          imageFile,
           videoFile,
+          startFrameFile,
           anchorImage,
+          anchorImages,
           gridImage,
           prompt,
+          characterProfile,
           qcCriteria,
           voiceover,
           hasAnchor,
           fetchFn: appFetch,
         });
-        if (res.usedModel && res.usedModel !== c.model) { c.model = res.usedModel; engine.save(); }
+        // 绝不把临时救急的 flash-lite 永久写回覆盖用户的主模型
+        if (res.usedModel && res.usedModel !== c.model && !/lite/i.test(res.usedModel)) { c.model = res.usedModel; engine.save(); }
         if (res.usedBase && res.usedBase !== c.base && /^AQ\./.test(dec(c.key))) { c.base = res.usedBase; engine.save(); }
         return res;
       },

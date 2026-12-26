@@ -353,7 +353,7 @@ test('nativeCaptainChat：内置原生队长支持附带本地参考图 + 系统
     assert.equal(r.ok, true);
     assert.equal(sawSys, true);
     assert.equal(sawImg, true);
-    assert.equal(r.usedModel, 'gemini-3.5-flash-lite');
+    assert.equal(r.usedModel, 'gemini-3.5-pro');
     assert.match(r.text, /check_workers/);
   } finally {
     fs.rmSync(tmpImg, { force: true });
