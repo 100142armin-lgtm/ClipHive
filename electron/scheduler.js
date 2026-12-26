@@ -82,6 +82,18 @@ function dispatch(state) {
         const prjPlat = prj.lockedPlatform || prj.platform || (prj.platforms && prj.platforms[0]) || '';
         if (prjPlat && prjPlat !== globalLock) continue;
       }
+      // 先图后片多镜头项目：若未预传外部锚点图，先让「镜头 1」出完首帧图定下主角与主场景，再自动把镜头 1 首帧图喂给镜头 2~N 做以图锁图参考！
+      if (shot.stage === 'image' && idx > 0 && prj.withImage && !prj.imageOnly && !shot.sourceImage) {
+        const s0 = prj.shots[0];
+        const s0Img = s0 && (
+          (s0.versions || []).filter((v) => v.stage === 'image' && v.file).pop()?.file
+          || s0.sourceImage
+          || ''
+        );
+        if (!s0Img) continue;
+        shot.sourceImage = s0Img;
+        if (!shot.anchorImage) shot.anchorImage = s0Img;
+      }
       // 尾帧续写分镜：必须等前一个分镜通过后，拿到它的尾帧图才能开工（同时继承基准人物锚点原图，绝不阻塞其他项目并行！）
       if (shot.useTailFrame && idx > 0) {
         const prev = prj.shots[idx - 1];
@@ -227,10 +239,14 @@ function approve(state, shotId) {
   return true;
 }
 
-/** 人工质检：带意见退回，仅重跑这个分镜；意见写入 prompt 以便重新生成 */
-function reject(state, shotId, comment, rewrite) {
+/** 人工质检：带意见退回，仅重跑这个分镜；支持显式指定参照某一镜的高清图（以图锁图重画/重拍！） */
+function reject(state, shotId, comment, rewrite, refImageFile = '') {
   const shot = findShot(state, shotId);
   if (!shot || !['review', 'approved'].includes(shot.status)) return false;
+  if (refImageFile && typeof refImageFile === 'string') {
+    shot.sourceImage = refImageFile;
+    shot.anchorImage = refImageFile;
+  }
   shot.feedback.push({ stage: shot.stage, comment, at: Date.now() });
   const key = shot.stage === 'image' ? 'imagePrompt' : 'videoPrompt';
   // 去掉上一次返工叠加的旧 Revision notes，防止多次返工后提示词越滚越长、前后矛盾导致平台拒生成
@@ -238,6 +254,7 @@ function reject(state, shotId, comment, rewrite) {
   // rewrite 为可选的 LLM 优化函数结果；没有则把最新意见干净附加为单条约束
   shot[key] = rewrite || `${base}. Revision notes: ${comment}`;
   shot.status = 'queued'; shot.retries = 0; shot.triedAccounts = [];
+  shot.aiQc = null;
   return true;
 }
 

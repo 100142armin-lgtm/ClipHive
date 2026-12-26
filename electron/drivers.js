@@ -107,13 +107,13 @@ async function ffmpegConcatNormalized(files, metas, out, ffmpegBin = 'ffmpeg') {
   const concatInputs = [];
   for (let i = 0; i < files.length; i++) {
     const m = metas[i] || {};
-    filters.push(`[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p[v${i}]`);
+    filters.push(`[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v${i}]`);
     if (anyAudio) {
       if (m.hasAudio) {
-        filters.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+        filters.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${i}]`);
       } else {
         const dur = Math.max(0.5, Number(m.duration) || 5).toFixed(3);
-        filters.push(`anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur}[a${i}]`);
+        filters.push(`anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur},asetpts=PTS-STARTPTS[a${i}]`);
       }
       concatInputs.push(`[v${i}][a${i}]`);
     } else {
@@ -128,13 +128,13 @@ async function ffmpegConcatNormalized(files, metas, out, ffmpegBin = 'ffmpeg') {
 
   args.push('-filter_complex', filters.join(';'), '-map', '[vout]');
   if (anyAudio) args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
-  args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out);
+  args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out);
 
   await runFfmpeg(args, ffmpegBin);
   return out;
 }
 
-/** FFmpeg 智能拼片：单段秒速直拷；多段编码一致走无损直拼，不一致自动归一化防花屏与音画错位 */
+/** FFmpeg 智能拼片：单段直拷；多段一律强制归一化重编码（统一时间基/帧率/SPS-PPS/48kHz音轨），彻底杜绝跨平台或同分辨率不同时间基导致的画面卡死成静图与时长暴涨！ */
 async function ffmpegConcat(files, out, ffmpegBin = 'ffmpeg', ffprobeBin = 'ffprobe') {
   if (!files || !files.length) throw new Error('没有可拼接的视频片段');
   fs.mkdirSync(path.dirname(out), { recursive: true });
@@ -144,26 +144,6 @@ async function ffmpegConcat(files, out, ffmpegBin = 'ffmpeg', ffprobeBin = 'ffpr
   }
 
   const metas = await Promise.all(files.map((f) => probeClipMeta(f, ffprobeBin)));
-  const allProbed = metas.every(Boolean);
-  const sameSpec = allProbed && metas.every((m) =>
-    m.width === metas[0].width &&
-    m.height === metas[0].height &&
-    m.codec === metas[0].codec &&
-    m.hasAudio === metas[0].hasAudio
-  );
-
-  if (sameSpec) {
-    const list = out + '.list.txt';
-    fs.writeFileSync(list, files.map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'));
-    try {
-      await runFfmpeg(['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', out], ffmpegBin);
-      try { fs.unlinkSync(list); } catch { /* ignore */ }
-      return out;
-    } catch {
-      try { fs.unlinkSync(list); } catch { /* ignore */ }
-      // 直拼失败自动回退到归一化重编码
-    }
-  }
   return ffmpegConcatNormalized(files, metas, out, ffmpegBin);
 }
 
@@ -265,8 +245,8 @@ async function buildQcVideoPreview({ videoFile, outVideo, ffmpegBin = 'ffmpeg' }
   }
 }
 
-/** 零成本静止假动画检测：对比首/中/尾 3 帧像素变化量，自动拦截“一整段完全没动的静止图视频” */
-async function checkVideoMotion(file, durationSec, { minDiff = 0.8, ffmpegBin = 'ffmpeg' } = {}) {
+/** 零成本静止假动画检测：对比首/中/尾 3 帧像素变化量，自动拦截“有声音但画面几乎静止/仅轻微噪点闪烁的假动态视频” */
+async function checkVideoMotion(file, durationSec, { minDiff = 2.4, ffmpegBin = 'ffmpeg' } = {}) {
   if (!durationSec || durationSec < 1.5) return { ok: true, isStatic: false, diff: null, skipped: true };
   const [f1, f2, f3] = await Promise.all([
     grabGrayFrame(file, durationSec * 0.15, ffmpegBin),

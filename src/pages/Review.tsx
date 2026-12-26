@@ -88,21 +88,45 @@ const ShotPreview = memo(function ShotPreview({
   );
 });
 
-/** 独立局部状态的退回修改建议框：打字只重渲染本输入框，绝不触碰整页 <video> 播放器，彻底零闪烁 */
-function RejectNoteBox({ shotId }: { shotId: string }) {
+type RefOption = { label: string; file: string };
+
+/** 收集同项目中可作为「以图锁图」参照的已出首帧图/尾帧图（供退回返工或分镜墙一键参照重画） */
+function collectProjectRefOptions(p: Project, excludeShotId = ''): RefOption[] {
+  const out: RefOption[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, file?: string) => {
+    const f = String(file || '').trim();
+    if (!f || seen.has(f)) return;
+    seen.add(f);
+    out.push({ label, file: f });
+  };
+  for (const sh of [...(p.shots || [])].sort((a, b) => a.index - b.index)) {
+    if (sh.id === excludeShotId) continue;
+    const latestImg = [...(sh.versions || [])].reverse().find((v) => v.stage === 'image' && v.file)?.file;
+    if (latestImg) add(`参照镜头 ${sh.index} 首帧图`, latestImg);
+    else if (sh.sourceImage) add(`参照镜头 ${sh.index} 参考图`, sh.sourceImage);
+    if (sh.tailFrameFile) add(`参照镜头 ${sh.index} 尾帧图`, sh.tailFrameFile);
+  }
+  return out;
+}
+
+/** 独立局部状态的退回修改建议框：打字只重渲染本输入框，支持选定「参照第 X 镜画面」真正传图重拍，绝不触碰整页 <video> */
+function RejectNoteBox({ shotId, refOptions = [] }: { shotId: string; refOptions?: RefOption[] }) {
   const [text, setText] = useState('');
+  const [refFile, setRefFile] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async () => {
     if (busy) return;
     const c = text.trim();
     if (!c) {
-      alert('请先在输入框写上修改建议（例如：语速太快、手部变形、镜头太晃），再点退回返工！');
+      alert('请先在输入框写上修改建议（例如：和镜头1教堂场景一致、天使保持镜头5金甲长相），再点退回返工！');
       return;
     }
     setBusy(true);
     try {
-      await window.hive.reject(shotId, c);
+      await window.hive.reject(shotId, c, refFile || undefined);
       setText('');
+      setRefFile('');
     } finally {
       setBusy(false);
     }
@@ -110,15 +134,183 @@ function RejectNoteBox({ shotId }: { shotId: string }) {
   return (
     <div className="card" style={{ padding: '.65rem', background: 'var(--bg)' }}>
       <label style={{ margin: '0 0 .35rem', fontSize: '.85rem' }}>✏️ 写修改建议（AI 导演自动重写成正向英文词）</label>
+      {refOptions.length > 0 && (
+        <select
+          value={refFile}
+          onChange={(e) => setRefFile(e.target.value)}
+          style={{ marginBottom: '.4rem', fontSize: '.78rem', padding: '.28rem .4rem' }}
+          title="选定某一镜的高清图后，重拍时会真正把那张图上传给平台作为参考（彻底解决脸/场景不一致）"
+        >
+          <option value="">📎 参考图：沿用本镜原图（默认）</option>
+          {refOptions.map((o) => <option key={o.file} value={o.file}>🖼️ {o.label}（以图锁图）</option>)}
+        </select>
+      )}
       <textarea
         style={{ minHeight: '4.5rem', fontSize: '.88rem' }}
         value={text}
         onChange={(e) => setText(e.target.value)}
-        placeholder="例：人物手部变形 / 语速太快 / 镜头不要太晃 / 天使托住婴儿车要更明显"
+        placeholder="例：场景和镜头1教堂保持一致 / 天使长相和金甲保持和镜头5一致 / 动作更有爆发力"
       />
       <button className="btn bad sm" style={{ width: '100%', marginTop: '.45rem' }} disabled={busy} onClick={submit}>
-        {busy ? '✨ AI 导演正在改写提示词…' : '↩ 带建议退回返工'}
+        {busy ? '✨ AI 导演正在改写提示词…' : (refFile ? '↩ 携选定参照图退回重拍' : '↩ 带建议退回返工')}
       </button>
+    </div>
+  );
+}
+
+/** 首帧定妆分镜墙单张卡片：横向网格并排对照，0积分免费刷图，支持直接选「参照镜头X重画」 */
+function StoryboardWallCard({
+  p,
+  x,
+  refOptions,
+  onZoom,
+  onEdit,
+}: {
+  p: Project;
+  x: Shot;
+  refOptions: RefOption[];
+  onZoom: (z: ZoomTarget) => void;
+  onEdit: () => void;
+}) {
+  const [redrawOpen, setRedrawOpen] = useState(false);
+  const [note, setNote] = useState('');
+  const [refFile, setRefFile] = useState(() => refOptions[0]?.file || '');
+  const [busy, setBusy] = useState(false);
+
+  const imgVer = [...(x.versions || [])].reverse().find((v) => v.stage === 'image' && v.file);
+  const imgFile = imgVer?.file || x.sourceImage || '';
+  const isWaitingAnchor = x.stage === 'image' && x.status === 'queued' && x.index > 1 && !x.sourceImage && p.withImage && !p.imageOnly;
+  const qc = x.aiQc;
+
+  const doRedraw = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const fb = note.trim() || (refFile ? '严格参照选定参考图保持人物五官、服装、教堂建筑与光线色调高度一致' : '重新生成更具电影张力与一致性的首帧构图');
+      await window.hive.reject(x.id, fb, refFile || undefined);
+      setNote('');
+      setRedrawOpen(false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="card"
+      style={{
+        padding: '.6rem',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '.42rem',
+        background: 'var(--bg)',
+        borderColor: x.status === 'failed' ? 'var(--bad)' : x.stage === 'video' ? 'var(--ok)' : undefined,
+      }}
+    >
+      <div className="row" style={{ justifyContent: 'space-between', gap: '.25rem', flexWrap: 'nowrap' }}>
+        <strong style={{ fontSize: '.86rem' }}>镜头 {x.index}</strong>
+        <div className="row" style={{ gap: '.2rem', flexWrap: 'nowrap' }}>
+          {x.stage === 'video' ? (
+            <span className="tag t-approved" style={{ fontSize: '.7rem' }}>🎬 已转视频</span>
+          ) : x.status === 'running' ? (
+            <LiveElapsed since={x.startedAt} prefix="生图" />
+          ) : isWaitingAnchor ? (
+            <span className="tag t-queued" style={{ fontSize: '.68rem' }}>⏳ 等镜1定妆</span>
+          ) : x.status === 'failed' ? (
+            <span className="tag t-failed" style={{ fontSize: '.7rem' }}>失败</span>
+          ) : x.status === 'review' ? (
+            <span className="tag t-review" style={{ fontSize: '.7rem' }}>待确认</span>
+          ) : (
+            <span className="tag t-queued" style={{ fontSize: '.7rem' }}>{x.status === 'approved' ? '已出图' : '排队'}</span>
+          )}
+          {qc?.status === 'pass' && <span className="tag t-approved" style={{ fontSize: '.68rem' }}>{qc.score}/10</span>}
+          {qc?.status === 'fail' && <span className="tag t-failed" style={{ fontSize: '.68rem' }}>{qc.score}/10</span>}
+        </div>
+      </div>
+
+      {imgFile ? (
+        <div style={{ position: 'relative' }}>
+          <img
+            src={fileUrl(imgFile)}
+            alt={`镜头 ${x.index}`}
+            style={{ width: '100%', aspectRatio: '9 / 14', objectFit: 'cover', borderRadius: '.55rem', border: '1px solid var(--line)', cursor: 'pointer', display: 'block', background: '#000' }}
+            onClick={() => onZoom({ src: fileUrl(imgFile), title: `${p.title} · 镜头 ${x.index} 首帧图`, isVideo: false })}
+          />
+          {x.versions.filter((v) => v.stage === 'image').length > 1 && (
+            <span className="tag t-running" style={{ position: 'absolute', top: '.35rem', right: '.35rem', fontSize: '.68rem' }}>
+              v{x.versions.filter((v) => v.stage === 'image').length}
+            </span>
+          )}
+        </div>
+      ) : (
+        <div
+          className="thumb"
+          style={{ width: '100%', aspectRatio: '9 / 14', fontSize: '.78rem', padding: '.6rem', textAlign: 'center' }}
+        >
+          {x.status === 'running' ? '🎨 正在免费生成首帧图…' : isWaitingAnchor ? '🔒 等待镜头 1 出图后\n自动继承人脸与场景参考' : '⏳ 等待排队生图'}
+        </div>
+      )}
+
+      <div className="muted" style={{ fontSize: '.75rem', lineHeight: 1.4, maxHeight: '2.9rem', overflow: 'hidden' }} title={x.imagePrompt || x.voiceover}>
+        {x.voiceover && x.voiceover !== '无' && x.voiceover !== '无。' ? x.voiceover : (x.imagePrompt || x.videoPrompt || '').slice(0, 72)}
+      </div>
+
+      {qc?.reason && qc.status === 'fail' && (
+        <div className="bad-t" style={{ fontSize: '.73rem', lineHeight: 1.35 }}>⚠️ {qc.reason}</div>
+      )}
+      {x.status === 'failed' && x.lastError && (
+        <div className="bad-t" style={{ fontSize: '.73rem', lineHeight: 1.35 }}>🚨 {x.lastError.slice(0, 90)}</div>
+      )}
+
+      <div className="row" style={{ gap: '.28rem', marginTop: 'auto', flexWrap: 'wrap' }}>
+        {x.stage === 'image' && x.status === 'review' && (
+          <button className="btn ok sm" style={{ flex: 1, fontSize: '.74rem', padding: '.22rem .35rem' }} title="锁定此首帧图并立即转入视频阶段" onClick={() => window.hive.approve(x.id)}>
+            ✅ 单镜转片
+          </button>
+        )}
+        {x.stage === 'image' && (x.status === 'review' || (x.imageOnly && x.status === 'approved')) && (
+          <button
+            className="btn ghost sm"
+            style={{ flex: 1, fontSize: '.74rem', padding: '.22rem .35rem', borderColor: 'var(--accent)', color: 'var(--accent)' }}
+            onClick={() => setRedrawOpen((v) => !v)}
+          >
+            🔁 参照重画
+          </button>
+        )}
+        {x.status === 'failed' && (
+          <button className="btn sm" style={{ flex: 1, fontSize: '.74rem', padding: '.22rem .35rem' }} onClick={() => window.hive.retry(x.id)}>
+            🔁 重试
+          </button>
+        )}
+        <button className="btn ghost sm" style={{ fontSize: '.74rem', padding: '.22rem .4rem' }} title="编辑本镜生图/视频提示词" onClick={onEdit}>✏️</button>
+        {imgFile && (
+          <button className="btn ghost sm" style={{ fontSize: '.74rem', padding: '.22rem .4rem' }} title="打开图片所在文件夹" onClick={() => window.hive.reveal(imgFile)}>📂</button>
+        )}
+      </div>
+
+      {redrawOpen && (
+        <div style={{ marginTop: '.2rem', padding: '.45rem', borderRadius: '.45rem', background: 'var(--surface)', border: '1px solid var(--line)', display: 'flex', flexDirection: 'column', gap: '.35rem' }}>
+          {refOptions.length > 0 && (
+            <select
+              value={refFile}
+              onChange={(e) => setRefFile(e.target.value)}
+              style={{ fontSize: '.75rem', padding: '.22rem .32rem' }}
+            >
+              <option value="">不换参考图（仅改词重画）</option>
+              {refOptions.map((o) => <option key={o.file} value={o.file}>🖼️ {o.label}</option>)}
+            </select>
+          )}
+          <input
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="例：保持和镜头1同一座教堂和人脸，乌云更压迫"
+            style={{ fontSize: '.75rem', padding: '.26rem .4rem' }}
+          />
+          <button className="btn sm" style={{ fontSize: '.74rem', padding: '.24rem' }} disabled={busy} onClick={doRedraw}>
+            {busy ? '✨ 提交中…' : '🎨 立即 0 积分重画此首帧'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -149,13 +341,19 @@ function groupByProject(entries: { p: Project; x: Shot }[]) {
 
 export default function Review({ s, goSettings }: { s: AppState; goSettings?: () => void }) {
   const [zoomed, setZoomed] = useState<ZoomTarget | null>(null);
-  const [editing, setEditing] = useState<{ id: string; title: string; voiceover: string; videoPrompt: string; duration: string } | null>(null);
-  const [viewTab, setViewTab] = useState<'all' | 'pending' | 'working' | 'approved'>('all');
+  const [editing, setEditing] = useState<{ id: string; title: string; stage: 'image' | 'video'; voiceover: string; imagePrompt: string; videoPrompt: string; duration: string } | null>(null);
+  const [viewTab, setViewTab] = useState<'all' | 'wall' | 'pending' | 'working' | 'approved'>('all');
+  const [launchPlatByPrj, setLaunchPlatByPrj] = useState<Record<string, string>>({});
+  const [wallMsg, setWallMsg] = useState('');
   const items = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'review' || x.status === 'failed').map((x) => ({ p, x })));
   const working = s.projects
     .flatMap((p) => p.shots.filter((x) => x.status === 'running' || (x.status === 'queued' && x.feedback.length > 0)).map((x) => ({ p, x })))
     .sort((a, b) => (shotSortTime(b.x, b.p) - shotSortTime(a.x, a.p)) || (b.x.index - a.x.index));
   const approved = s.projects.flatMap((p) => p.shots.filter((x) => x.status === 'approved').map((x) => ({ p, x })));
+  const wallProjects = [...s.projects]
+    .filter((p) => p.shots.some((sh) => sh.stage === 'image' || sh.versions.some((v) => v.stage === 'image' && v.file)))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const wallImageShotsCount = wallProjects.reduce((n, p) => n + p.shots.filter((sh) => sh.stage === 'image').length, 0);
   const accEmail = (id?: string | null) => s.accounts.find((a) => a.id === id)?.email || '';
 
   const row = (p: Project, x: Shot, allowReject: boolean) => {
@@ -296,11 +494,11 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
           <button
             className="btn ghost sm"
             style={{ width: '100%' }}
-            onClick={() => setEditing({ id: x.id, title: `${p.title} · 镜头 ${x.index}`, voiceover: x.voiceover, videoPrompt: x.videoPrompt || x.imagePrompt, duration: x.duration || '8s' })}
+            onClick={() => setEditing({ id: x.id, title: `${p.title} · 镜头 ${x.index}`, stage: x.stage, voiceover: x.voiceover, imagePrompt: x.imagePrompt || '', videoPrompt: x.videoPrompt || x.imagePrompt, duration: x.duration || '8s' })}
           >
             ✏️ 编辑提示词 / 重跑
           </button>
-          {allowReject && x.versions.length > 0 && <RejectNoteBox shotId={x.id} />}
+          {allowReject && x.versions.length > 0 && <RejectNoteBox shotId={x.id} refOptions={collectProjectRefOptions(p, x.id)} />}
         </div>
       </div>
     );
@@ -368,6 +566,7 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
         <h2>质检台 <span className="muted">（AI 后台异步整段看片防穿帮 + 四宫格一键对照）</span></h2>
         <div className="seg">
           <button className={viewTab === 'all' ? 'on' : ''} onClick={() => setViewTab('all')}>全部 ({items.length + working.length + approved.length})</button>
+          <button className={viewTab === 'wall' ? 'on' : ''} onClick={() => setViewTab('wall')}>🖼️ 首帧定妆墙 ({wallImageShotsCount || wallProjects.length})</button>
           <button className={viewTab === 'pending' ? 'on' : ''} onClick={() => setViewTab('pending')}>待处理 ({items.length})</button>
           <button className={viewTab === 'working' ? 'on' : ''} onClick={() => setViewTab('working')}>生成/返工 ({working.length})</button>
           <button className={viewTab === 'approved' ? 'on' : ''} onClick={() => setViewTab('approved')}>已通过 ({approved.length})</button>
@@ -461,6 +660,88 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
           )}
         </div>
       </div>
+      {(viewTab === 'wall' || (viewTab === 'all' && wallImageShotsCount > 0)) && (
+        <div className="card glow" style={{ marginBottom: '1rem' }}>
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: '.5rem', flexWrap: 'wrap' }}>
+            <div>
+              <h3 style={{ margin: 0 }}>🖼️ 首帧定妆分镜墙 <span className="muted" style={{ fontSize: '.82rem', fontWeight: 400 }}>（横向并排一眼对照人脸与场景 · 0 积分免费刷图 · 全满意再开闸花额度拍视频）</span></h3>
+            </div>
+            {wallMsg && <span className="ok-t" style={{ fontSize: '.82rem' }}>{wallMsg}</span>}
+          </div>
+          {wallProjects.length === 0 ? (
+            <div className="muted">暂无带首帧图定妆的项目。向队长发剧本要求「先图后片（withImage）」或「免费生成首帧图」后，所有镜头首帧图会自动并排铺在这里供你对照锁定！</div>
+          ) : (
+            wallProjects.map((p) => {
+              const sortedShots = [...p.shots].sort((a, b) => a.index - b.index);
+              const readyImgs = sortedShots.filter((sh) => sh.versions.some((v) => v.stage === 'image' && v.file) || sh.sourceImage).length;
+              const launchable = sortedShots.filter((sh) => sh.stage === 'image' && (sh.status === 'review' || (sh.imageOnly && sh.status === 'approved')) && (sh.versions.some((v) => v.stage === 'image' && v.file) || sh.sourceImage)).length;
+              const chosenPlat = launchPlatByPrj[p.id] ?? '';
+              return (
+                <div key={p.id} style={{ marginTop: '.75rem', paddingTop: '.65rem', borderTop: '1px solid var(--line)' }}>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: '.65rem', gap: '.5rem', flexWrap: 'wrap' }}>
+                    <div className="row" style={{ gap: '.45rem', flexWrap: 'wrap' }}>
+                      <strong>🎞️ {p.title}</strong>
+                      <span className="tag t-approved">已出首帧 {readyImgs}/{p.shots.length}</span>
+                      {launchable > 0 && <span className="muted" style={{ fontSize: '.8rem' }}>（未扣任何视频额度，确认全镜一致后再点右侧开闸）</span>}
+                    </div>
+                    <div className="row" style={{ gap: '.4rem', flexWrap: 'wrap' }}>
+                      {launchable > 0 && (
+                        <>
+                          <select
+                            value={chosenPlat}
+                            onChange={(e) => setLaunchPlatByPrj((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                            style={{ width: 'auto', fontSize: '.78rem', padding: '.26rem .45rem' }}
+                            title="选择接下来拍视频要使用的平台池"
+                          >
+                            <option value="">视频池：沿用当前 ({p.lockedPlatform || p.platform || '默认'})</option>
+                            <option value="muse">视频池：Muse AI</option>
+                            <option value="flow">视频池：Google Flow</option>
+                            <option value="vids">视频池：Google Vids</option>
+                          </select>
+                          <button
+                            className="btn ok sm"
+                            onClick={async () => {
+                              const r = await window.hive.launchProjectVideos(p.id, chosenPlat);
+                              if (r.ok) {
+                                setWallMsg(`🚀 「${p.title}」已锁定 ${r.count} 张首帧图，正式开闸转拍视频！`);
+                                setTimeout(() => setWallMsg(''), 5000);
+                              } else if (r.error) {
+                                alert(r.error);
+                              }
+                            }}
+                          >
+                            🚀 全部首帧满意，一键转拍视频（{launchable} 镜）
+                          </button>
+                        </>
+                      )}
+                      <button
+                        className="btn ghost sm"
+                        onClick={async () => {
+                          if (confirm(`确认删除项目「${p.title}」？`)) await window.hive.removeProject(p.id);
+                        }}
+                      >
+                        🗑️ 删项目
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(13.8rem, 1fr))', gap: '.75rem' }}>
+                    {sortedShots.map((sh) => (
+                      <StoryboardWallCard
+                        key={sh.id}
+                        p={p}
+                        x={sh}
+                        refOptions={collectProjectRefOptions(p, sh.id)}
+                        onZoom={setZoomed}
+                        onEdit={() => setEditing({ id: sh.id, title: `${p.title} · 镜头 ${sh.index}`, stage: sh.stage, voiceover: sh.voiceover, imagePrompt: sh.imagePrompt || '', videoPrompt: sh.videoPrompt || sh.imagePrompt, duration: sh.duration || '8s' })}
+                      />
+                    ))}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
       {(viewTab === 'all' || viewTab === 'working') && working.length > 0 && (
         <div className="card glow" style={{ marginBottom: '1rem' }}>
           <h3>🔄 正在生成 / 返工修复中（{working.length}）</h3>
@@ -478,7 +759,7 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
                   {x.lastError && <div className="bad-t" style={{ marginTop: '.2rem', fontSize: '.85rem' }}>上次异常：{x.lastError}</div>}
                 </div>
                 <div className="row" style={{ gap: '.35rem' }}>
-                  <button className="btn ghost sm" onClick={() => setEditing({ id: x.id, title: `${p.title} · 镜头 ${x.index}`, voiceover: x.voiceover, videoPrompt: x.videoPrompt || x.imagePrompt, duration: x.duration || '8s' })}>✏️ 编辑</button>
+                  <button className="btn ghost sm" onClick={() => setEditing({ id: x.id, title: `${p.title} · 镜头 ${x.index}`, stage: x.stage, voiceover: x.voiceover, imagePrompt: x.imagePrompt || '', videoPrompt: x.videoPrompt || x.imagePrompt, duration: x.duration || '8s' })}>✏️ 编辑</button>
                   <button className="btn ghost sm" onClick={() => window.hive.retry(x.id)}>🔁 立即重拍</button>
                 </div>
               </div>
@@ -507,8 +788,14 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
             <h3>✏️ 编辑镜头参数：{editing.title}</h3>
             <label>原文台词 / 标题</label>
             <input value={editing.voiceover} onChange={(e) => setEditing({ ...editing, voiceover: e.target.value })} />
-            <label>视频生成提示词</label>
-            <textarea style={{ minHeight: '6rem' }} value={editing.videoPrompt} onChange={(e) => setEditing({ ...editing, videoPrompt: e.target.value })} />
+            {editing.stage === 'image' && (
+              <>
+                <label>首帧生图提示词（Image Prompt）</label>
+                <textarea style={{ minHeight: '5.5rem' }} value={editing.imagePrompt} onChange={(e) => setEditing({ ...editing, imagePrompt: e.target.value })} />
+              </>
+            )}
+            <label>视频生成提示词（Video Prompt）</label>
+            <textarea style={{ minHeight: '5.5rem' }} value={editing.videoPrompt} onChange={(e) => setEditing({ ...editing, videoPrompt: e.target.value })} />
             <label>时长</label>
             <input value={editing.duration} onChange={(e) => setEditing({ ...editing, duration: e.target.value })} placeholder="例：8s" />
             <div className="row" style={{ marginTop: '.9rem', justifyContent: 'flex-end' }}>
@@ -516,7 +803,13 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
               <button
                 className="btn sm"
                 onClick={async () => {
-                  await window.hive.editShot(editing.id, { voiceover: editing.voiceover, videoPrompt: editing.videoPrompt, duration: editing.duration, requeue: true });
+                  await window.hive.editShot(editing.id, {
+                    voiceover: editing.voiceover,
+                    ...(editing.stage === 'image' ? { imagePrompt: editing.imagePrompt } : {}),
+                    videoPrompt: editing.videoPrompt,
+                    duration: editing.duration,
+                    requeue: true,
+                  });
                   setEditing(null);
                 }}
               >

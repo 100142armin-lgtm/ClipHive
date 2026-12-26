@@ -802,7 +802,15 @@ class Engine {
     }
     this.state.projects = this.state.projects.filter((x) => x.id !== id); this.save();
   }
-  clearProjects() { for (const p of [...this.state.projects]) this.removeProject(p.id); }
+  clearProjects() {
+    for (const p of [...this.state.projects]) this.removeProject(p.id);
+    // 清空队列时同步解除旧项目的「已锁剧本」，防止后续发新剧本时队长继续拿着上一部片子的旧剧本串台！
+    if (this.state.settings && this.state.settings.scriptBible) {
+      this.state.settings.scriptBible = '';
+      this.log.add('info', 'system', '已同步解除旧项目「已锁剧本」，方便干净开启新剧本');
+      this.save();
+    }
+  }
   approve(shotId) {
     const s = S.findShot(this.state, shotId);
     const r = S.approve(this.state, shotId);
@@ -813,15 +821,34 @@ class Engine {
     this.save();
     return r;
   }
-  reject(shotId, comment) {
+  reject(shotId, comment, refImageFile = '') {
     const s = S.findShot(this.state, shotId);
     if (!s || !['review', 'approved'].includes(s.status)) return false;
     const prj = this.state.projects.find((p) => p.id === s.projectId);
+    let cleanRef = '';
+    if (refImageFile && typeof refImageFile === 'string') {
+      const resolvedRef = path.resolve(refImageFile);
+      const isImgExt = /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(resolvedRef);
+      const dataRoot = path.resolve(this.dataDir) + path.sep;
+      const inDataDir = resolvedRef.toLowerCase().startsWith(dataRoot.toLowerCase());
+      const knownInProject = Boolean(prj && (
+        (Array.isArray(prj.sourceImages) && prj.sourceImages.some((f) => f && path.resolve(f) === resolvedRef))
+        || (Array.isArray(prj.shots) && prj.shots.some((sh) =>
+          (sh.sourceImage && path.resolve(sh.sourceImage) === resolvedRef)
+          || (sh.anchorImage && path.resolve(sh.anchorImage) === resolvedRef)
+          || (Array.isArray(sh.versions) && sh.versions.some((v) => v.file && path.resolve(v.file) === resolvedRef))
+        ))
+      ));
+      if (isImgExt && (inDataDir || knownInProject) && fs.existsSync(resolvedRef)) {
+        cleanRef = resolvedRef;
+      }
+    }
     const finish = (rewrittenPrompt) => {
-      const r = S.reject(this.state, shotId, comment, rewrittenPrompt);
+      const r = S.reject(this.state, shotId, comment, rewrittenPrompt, cleanRef);
       if (r) {
         const tag = rewrittenPrompt ? '（AI 返修导演已将意见重写为正向英文词）' : '';
-        this.log.add('warn', 'qc', `退回返工：「${prj?.title || '项目'} · 镜头 ${s.index}」已退回给队员重拍${tag}，修改建议：${comment || '无'}`);
+        const refTag = cleanRef ? `（已绑定参照图 ${path.basename(cleanRef)} 以图锁图重拍）` : '';
+        this.log.add('warn', 'qc', `退回返工：「${prj?.title || '项目'} · 镜头 ${s.index}」已退回给队员重拍${tag}${refTag}，修改建议：${comment || '无'}`);
       }
       this.save();
       return r;
@@ -829,10 +856,13 @@ class Engine {
     const canRewrite = Boolean(this.rewritePromptFn && this.state.settings.llm && String(comment || '').trim());
     if (!canRewrite) return finish(undefined);
     const pKey = s.stage === 'image' ? 'imagePrompt' : 'videoPrompt';
+    const fbWithRef = cleanRef
+      ? `${String(comment || '').trim()} (IMPORTANT: A visual reference image from the target shot is attached—strictly match its character face, wardrobe, architecture, and lighting!)`
+      : String(comment || '').trim();
     return Promise.race([
       this.rewritePromptFn({
         originalPrompt: s[pKey] || s.voiceover || '',
-        feedback: String(comment || '').trim(),
+        feedback: fbWithRef,
         stage: s.stage,
         qcCriteria: s.qcCriteria || prj?.qcCriteria || '',
         mode: 'revision',
@@ -840,6 +870,50 @@ class Engine {
       new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 12000)),
     ]).then((rw) => finish(rw && rw.prompt ? rw.prompt : undefined))
       .catch(() => finish(undefined));
+  }
+  /** 首帧定妆分镜墙「一键开闸转拍视频」：把该项目所有已出图待确认（或纯生图已过审）的首帧图全部锁定绑定，统一转入视频阶段开拍！ */
+  launchProjectVideos(projectId, targetPlatform = '') {
+    const prj = this.state.projects.find((p) => p.id === projectId);
+    if (!prj) return { ok: false, count: 0, error: '项目不存在' };
+    const globalLock = this.state.settings.lockedPlatform || '';
+    const wantPlat = String(targetPlatform || '').trim();
+    if (wantPlat && globalLock && wantPlat !== globalLock) {
+      return { ok: false, count: 0, error: `当前已开启全局平台硬锁（仅限 ${byId(globalLock)?.name || globalLock}），无法指定其他视频池` };
+    }
+    if (wantPlat && byId(wantPlat)) {
+      prj.platform = wantPlat;
+      prj.lockedPlatform = wantPlat;
+      prj.platforms = [wantPlat];
+      prj.strictPlatform = false;
+    }
+    let count = 0;
+    for (const sh of prj.shots) {
+      const latestImg = (sh.versions || []).filter((v) => v.stage === 'image' && v.file).pop();
+      const imgFile = (latestImg && latestImg.file) || sh.sourceImage || '';
+      if (sh.stage === 'image' && imgFile && (sh.status === 'review' || (sh.imageOnly && sh.status === 'approved'))) {
+        sh.imageOnly = false;
+        sh.sourceImage = imgFile;
+        if (!sh.anchorImage) sh.anchorImage = imgFile;
+        sh.stage = 'video';
+        sh.status = 'queued';
+        sh.retries = 0;
+        sh.triedAccounts = [];
+        sh.aiQc = null;
+        sh.visualRetries = 0;
+        sh.lastError = null;
+        count++;
+      }
+    }
+    if (count > 0) {
+      prj.imageOnly = false;
+      prj.finalFile = null;
+      const platName = byId(prj.lockedPlatform || prj.platform || '')?.name || prj.platform || '默认池';
+      this.log.add('ok', 'qc', `🚀 首帧定妆墙开闸：「${prj.title}」已锁定 ${count} 张首帧图，正式转入 [${platName}] 池开始生成视频！`);
+      if (this.paused) this.setPaused(false, 'launch_videos');
+      this.save();
+      return { ok: true, count, platform: prj.lockedPlatform || prj.platform || '' };
+    }
+    return { ok: false, count: 0, error: '该项目暂无已出图可转视频的镜头' };
   }
   retryFailed(shotId) {
     const s = S.findShot(this.state, shotId);
@@ -1074,9 +1148,11 @@ class Engine {
       const curPool = p.lockedPlatform || p.platform || '';
       if (fromPlatform && curPool !== fromPlatform) continue;
       if (titleContains && !String(p.title || '').includes(titleContains)) continue;
+      const movable = p.shots.filter((sh) => sh.status === 'queued' || sh.status === 'failed');
+      if (!movable.length) continue;
       const curHasRelay = curPool ? this.poolHasRelayAccount(curPool) : false;
       // 同平台仍有可用额度账号时：优先保护单平台指定任务与同池轮询，严禁提前跨池；
-      // 若老板已处于「自由」模式且原池已彻底无任何可接力额度号（!curHasRelay），自动释放旧项目硬锁允许切到健康平台接力完成！
+      // 若老板明确授权强转（force:true）或原池已彻底无任何可接力额度号（!curHasRelay），允许切到健康平台接力完成！
       if (curHasRelay && !force) {
         if (p.strictPlatform && curPool && curPool !== dest.id) {
           skippedStrict++;
@@ -1087,8 +1163,6 @@ class Engine {
         }
         continue;
       }
-      const movable = p.shots.filter((sh) => sh.status === 'queued' || sh.status === 'failed');
-      if (!movable.length) continue;
       p.platform = dest.id;
       p.lockedPlatform = dest.id;
       p.platforms = [dest.id];

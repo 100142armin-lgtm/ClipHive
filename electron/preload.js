@@ -7,7 +7,7 @@ contextBridge.exposeInMainWorld('hive', {
   loginAccount: call('account:login'), markLoggedIn: call('account:markLoggedIn'), clearCooldown: call('account:clearCooldown'), workerScreenshot: call('worker:screenshot'), getTotp: call('account:totp'),
   checkQuota: call('account:checkQuota'), checkAllQuotas: call('account:checkAllQuotas'), refreshPairCode: call('api:refreshPairCode'),
   launcherInfo: call('launcher:info'), launchIncognito: call('launcher:open'), closeIncognito: call('launcher:closeAll'),
-  createProjects: call('projects:create'), approve: call('shot:approve'), reject: call('shot:reject'), retry: call('shot:retry'), retryNoImage: call('shot:retryNoImage'), editShot: call('shot:edit'),
+  createProjects: call('projects:create'), approve: call('shot:approve'), reject: call('shot:reject'), retry: call('shot:retry'), retryNoImage: call('shot:retryNoImage'), editShot: call('shot:edit'), launchProjectVideos: call('project:launchVideos'),
   setSettings: call('settings:set'), detectKey: call('llm:detect'), saveLlm: call('llm:save'), testVisualLlm: call('llm:testVisual'), storyboard: call('llm:storyboard'),
   loadSheet: call('sheet:load'), loadCsv: call('sheet:loadCsv'), formatExportName: call('sheet:formatName'), prepareSheetRow: call('sheet:prepare'),
   reveal: call('open'), openUrl: call('open:url'), apiInfo: call('api:info'),
@@ -30,4 +30,5 @@ contextBridge.exposeInMainWorld('hive', {
   onIncident: (cb) => { const f = (_e, inc) => cb(inc); ipcRenderer.on('alert:incident', f); return () => ipcRenderer.removeListener('alert:incident', f); },
   onUpdateStatus: (cb) => { const f = (_e, u) => cb(u); ipcRenderer.on('update:status', f); return () => ipcRenderer.removeListener('update:status', f); },
   onUpdateProgress: (cb) => { const f = (_e, p) => cb(p); ipcRenderer.on('update:progress', f); return () => ipcRenderer.removeListener('update:progress', f); },
+  onReverseProgress: (cb) => { const f = (_e, p) => cb(p); ipcRenderer.on('reverse:progress', f); return () => ipcRenderer.removeListener('reverse:progress', f); },
 });

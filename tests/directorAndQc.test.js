@@ -278,3 +278,94 @@ test('AI 脱敏剥离 JSON 外壳 + Vids 撞图风控详细日志诊断、有备
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Engine.clearProjects 同步解除旧项目 scriptBible 剧本锁，防止换新剧本串台', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliphive-clear-'));
+  try {
+    const eng = new Engine({ dataDir: tmpDir, driver: { generate: async () => ({ ok: true }), compose: async () => '' } });
+    eng.setSettings({ scriptBible: '旧剧本《神迹降临》' });
+    eng.createProjects([{ title: '旧片', shots: [{ voiceover: 'v1', image_prompt: 'p1', video_prompt: 'v1' }] }], { platform: 'flow', withImage: false });
+    assert.equal(eng.state.settings.scriptBible, '旧剧本《神迹降临》');
+    eng.clearProjects();
+    assert.equal(eng.state.projects.length, 0);
+    assert.equal(eng.state.settings.scriptBible, '', '清空队列必须同步解除旧剧本锁');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('方式 A 以图锁图闭环：镜头1定妆锚点自动继承给后续镜头 + 指定参照镜头返工 + 分镜墙一键开闸转视频', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliphive-wall-'));
+  const img1 = path.join(tmpDir, 'shot1_anchor.png');
+  const img2 = path.join(tmpDir, 'shot2_frame.png');
+  const img5 = path.join(tmpDir, 'shot5_angel.png');
+  fs.writeFileSync(img1, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(img2, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(img5, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  try {
+    const eng = new Engine({
+      dataDir: tmpDir,
+      driver: { generate: async () => ({ ok: true, file: img1 }), compose: async () => path.join(tmpDir, 'final.mp4') },
+    });
+    const a1 = eng.addAccount({ platform: 'flow', email: 'f1@test.com' });
+    const a2 = eng.addAccount({ platform: 'flow', email: 'f2@test.com' });
+    eng.updateAccount(a1, { loggedIn: true, credits: 100 });
+    eng.updateAccount(a2, { loggedIn: true, credits: 100 });
+
+    const [prjId] = eng.createProjects([{
+      title: '分镜墙测试片',
+      platform: 'flow',
+      withImage: true,
+      shots: [
+        { voiceover: 'S01', image_prompt: 'church man', video_prompt: 'v1' },
+        { voiceover: 'S02', image_prompt: 'angel descends', video_prompt: 'v2' },
+      ],
+    }], { platform: 'flow', withImage: true });
+
+    // 1. 镜头 1 未出图前，即使有 2 个空闲账号，镜头 2 必须等待镜头 1 定妆锚点
+    const firstJobs = S.dispatch(eng.state);
+    assert.equal(firstJobs.length, 1);
+    assert.equal(firstJobs[0].shot.index, 1);
+
+    // 2. 镜头 1 出图后，镜头 2 自动继承镜头 1 首帧图作为 sourceImage & anchorImage！
+    S.complete(eng.state, firstJobs[0], { ok: true, file: img1 });
+    const nextJobs = S.dispatch(eng.state);
+    assert.equal(nextJobs.length, 1);
+    assert.equal(nextJobs[0].shot.index, 2);
+    assert.equal(nextJobs[0].shot.sourceImage, img1);
+    assert.equal(nextJobs[0].shot.anchorImage, img1);
+    S.complete(eng.state, nextJobs[0], { ok: true, file: img2 });
+
+    // 3. 退回镜头 2 并显式指定参照 img5（例如镜头 5 天使图），必须绑定到 shot.sourceImage！
+    const prj = eng.state.projects.find((p) => p.id === prjId);
+    const shot2 = prj.shots[1];
+    // 3a. 安全边界：尝试注入非图片文件（state.json）或目录外任意图片，均被拦截不覆盖 sourceImage
+    const secretFile = path.join(tmpDir, 'state.json');
+    fs.writeFileSync(secretFile, '{"secret":"nope"}');
+    await eng.reject(shot2.id, '尝试非法绑定非图片', secretFile);
+    assert.equal(shot2.sourceImage, img1);
+    shot2.status = 'review';
+
+    // 3b. 合法的 dataDir 内图片 refImageFile 正常绑定
+    await eng.reject(shot2.id, '天使脸和金甲参照镜头5', img5);
+    assert.equal(shot2.sourceImage, img5);
+    assert.equal(shot2.anchorImage, img5);
+    assert.equal(shot2.status, 'queued');
+
+    // 重新模拟镜头 2 出图待确认
+    shot2.status = 'review';
+    shot2.versions.push({ v: 2, stage: 'image', file: img2, account: a1, platform: 'flow', prompt: 'p2', at: Date.now() });
+
+    // 4. 分镜墙一键开闸转拍视频（并切到 Muse 池）：两镜全部自动绑定各自首帧图转入 stage: 'video'
+    const res = eng.launchProjectVideos(prjId, 'muse');
+    assert.equal(res.ok, true);
+    assert.equal(res.count, 2);
+    assert.equal(prj.lockedPlatform, 'muse');
+    assert.equal(prj.shots[0].stage, 'video');
+    assert.equal(prj.shots[0].sourceImage, img1);
+    assert.equal(prj.shots[1].stage, 'video');
+    assert.equal(prj.shots[1].sourceImage, img2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

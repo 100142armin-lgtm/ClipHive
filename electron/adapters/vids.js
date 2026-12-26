@@ -62,12 +62,49 @@ function parseVidsQuotaLabel(label, now = Date.now()) {
   };
 }
 
-/** 等待 Google Vids 编辑器加载完成（识别是否跳到了 Google 登录页） */
-async function waitEditorReady(page, timeoutMs = 45000) {
+/** 等待 Google Vids 编辑器加载完成（自动处理 Google 選擇帳戶页，识别是否跳到了 Google 登录页） */
+async function waitEditorReady(page, timeoutMs = 45000, email = '') {
   const deadline = Date.now() + timeoutMs;
+  let chooserTries = 0;
   while (Date.now() < deadline) {
     const u = page.url();
-    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(u)) return 'login';
+    if (/accounts\.google\.com/i.test(u)) {
+      if (chooserTries < 2) {
+        chooserTries++;
+        if (/SignOutOptions/i.test(u)) {
+          await page.load('https://vids.new', 30000).catch(() => {});
+          await sleep(1200);
+          continue;
+        }
+        const alreadySignedInChooser = await page.eval(`(() => {
+          const hasInput = !!document.querySelector('input[type="email"], input[type="password"], input#identifierId');
+          if (hasInput) return false;
+          const txt = (document.body && document.body.innerText) || '';
+          return /(?:管理您的\\s*Google\\s*(?:账号|帳戶)|Manage your Google Account)/i.test(txt)
+            && /(?:退出|登出|Sign out)/i.test(txt);
+        })()`).catch(() => false);
+        if (alreadySignedInChooser) {
+          await page.load('https://vids.new', 30000).catch(() => {});
+          await sleep(1200);
+          continue;
+        }
+        const pt = await page.eval(`((targetEmail) => {
+          const want = String(targetEmail || '').trim().toLowerCase();
+          const cards = Array.from(document.querySelectorAll('[data-identifier], [data-email], li[role="link"], div[role="link"], div[data-authuser]'));
+          const pick = (want && cards.find((el) => (el.getAttribute('data-identifier') || el.getAttribute('data-email') || el.innerText || '').toLowerCase().includes(want)))
+            || cards.find((el) => /@[a-z0-9.-]+\\.[a-z]{2,}/i.test(el.innerText || ''));
+          if (!pick) return null;
+          const r = pick.getBoundingClientRect();
+          return r.width > 20 && r.height > 20 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+        })(${JSON.stringify(email)})`).catch(() => null);
+        if (pt) {
+          await page.clickAt(pt.x, pt.y).catch(() => {});
+          await sleep(2500);
+          continue;
+        }
+      }
+      if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(u)) return 'login';
+    }
     const st = await page.eval(`(() => {
       const rail = document.querySelector(${JSON.stringify(SEL.railBtn)})
         || Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => /AI\s*(?:影片|短片|视频|video)|veo|generate\s*video/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')));

@@ -127,7 +127,11 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
     ``,
     `五、成片云端同步目录：${cloudFolder || '未指定（可在设置/总指挥页绑定 Google Drive 同步文件夹，成片自动入云）'}`,
     ...(Array.isArray(recentAssets) && recentAssets.length
-      ? [``, `五·补充【最近已生成的本地首帧图 / 成品精确路径（可直接原样填进 shots[i].imageUrl 逐镜转视频，免重复生图）】`, ...recentAssets.slice(0, 24).map((f) => `  • ${f}`)]
+      ? [
+          ``,
+          `五·补充【历史本地图片路径（严禁擅自复用！仅在老板明确说「复用上次的图 / 直接用已出首帧图」时才允许引用；当老板发来新剧本、修改版剧本或要求按 First-Frame Image Prompt 重新生图时，必须彻底忽略下方旧图，老实先生成全新首帧图！）】`,
+          ...recentAssets.slice(0, 24).map((f) => `  • ${f}`),
+        ]
       : []),
     ...(String(scriptBible || '').trim()
       ? [``, `📌【当前定稿剧本（剧本圣经 · 最高执行依据 · 严禁漏镜/严禁篡改原语种旁白/严格锁定全部人物与道具资产）】`, String(scriptBible).trim().slice(0, 12000)]
@@ -159,7 +163,7 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
     ``,
     `【队长下令规范】当你需要让我（ClipHive 助手）直接执行操作时，请在回复末尾附上一个 \`\`\`cliphive 代码块（JSON 格式），支持以下指令：`,
     `1. 实时查岗所有队员窗口（看是否带图、是否在生成、冷却/报错状态）：{"action":"check_workers","platform":"muse"} （platform 可省略查全部）`,
-    `2. 跨池急救转单（把受阻平台池里排队/失败的任务迁移到健康备用池）：{"action":"reassign_pool","fromPlatform":"muse","toPlatform":"vids"} （支持可选 titleContains）`,
+    `2. 跨池急救转单（把受阻平台池里排队/失败的任务迁移到健康备用池；若老板明确口头批准“可以转/换池”，务必附带 \`"force":true\` 解除旧锁；若项目已全部通过 7/7 无需再转）：{"action":"reassign_pool","fromPlatform":"muse","toPlatform":"vids","force":false} （支持可选 titleContains）`,
     `3. 启用/雪藏问题队员账号：{"action":"toggle_account","email":"xxx@mozmail.com","enabled":false}`,
     `4. 一键重试失败镜头：{"action":"retry_failed","platform":"muse"} （platform 可省略重试全部）`,
     `5. 读取任意 Google 表格或本地 Excel 内容发给你学习：{"action":"read_sheet","url":"https://docs.google.com/spreadsheets/d/..."}`,
@@ -180,7 +184,7 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
     '```cliphive',
     '{"summary":"把第1、2条派给Muse池，第3条派给Google Vids池","actions":[{"action":"dispatch_sheet","platform":"muse","rowIndices":[0,1]},{"action":"dispatch_sheet","platform":"vids","rowIndices":[2]}]}',
     '```',
-    `请先简明汇报你看到的全盘状态，等待我下达本轮生产需求！`,
+    `（注：以上仅为当前实时背景战报。若老板本轮已发出具体剧本、修改要求或明确指令，请直接针对老板最新消息回应并推进，绝不要机械复读背景战报！）`,
   );
 
   return lines.join('\n');

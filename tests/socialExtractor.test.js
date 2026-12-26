@@ -7,6 +7,8 @@ const path = require('node:path');
 const {
   getPrivateYtdlpPath,
   findYtdlpBinary,
+  parseElectronProxyString,
+  assertSafePublicHttpUrl,
   extractHtmlVideoUrl,
   fetchMediaFromUrl,
 } = require('../electron/socialExtractor');
@@ -85,6 +87,33 @@ test('findYtdlpBinary detects private binary in dataDir/bin', () => {
     assert.equal(found.installed, true);
     assert.equal(found.source, 'builtin');
     assert.equal(found.path, target);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseElectronProxyString 精准解析 Electron PROXY/SOCKS5 系统代理规则喂给 yt-dlp', () => {
+  assert.equal(parseElectronProxyString('PROXY 127.0.0.1:7890; DIRECT'), 'http://127.0.0.1:7890');
+  assert.equal(parseElectronProxyString('SOCKS5 127.0.0.1:7891; DIRECT'), 'socks5://127.0.0.1:7891');
+  assert.equal(parseElectronProxyString('PROXY file:///etc/passwd'), '');
+  assert.equal(parseElectronProxyString('DIRECT'), '');
+  assert.equal(parseElectronProxyString(''), '');
+});
+
+test('assertSafePublicHttpUrl 与 fetchMediaFromUrl 拦截回环/内网 SSRF 及非 http(s) 协议', async () => {
+  assert.throws(() => assertSafePublicHttpUrl('http://127.0.0.1:8080/secret'), /内网|本机/);
+  assert.throws(() => assertSafePublicHttpUrl('http://169.254.169.254/latest/meta-data/'), /内网|本机/);
+  assert.throws(() => assertSafePublicHttpUrl('http://localhost:3000/api'), /内网|本机/);
+  assert.throws(() => assertSafePublicHttpUrl('http://192.168.1.1/admin'), /内网|本机/);
+  assert.throws(() => assertSafePublicHttpUrl('file:///C:/Windows/win.ini'), /http/);
+  assert.equal(assertSafePublicHttpUrl('https://www.facebook.com/reel/123'), 'https://www.facebook.com/reel/123');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliphive-ssrf-'));
+  try {
+    await assert.rejects(
+      () => fetchMediaFromUrl({ rawUrl: 'http://127.0.0.1:9999/test.mp4', dataDir: tmpDir }),
+      /内网|本机/
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

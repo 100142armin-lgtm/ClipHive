@@ -667,11 +667,15 @@ function setupIpc() {
           id: String(m.id || '').slice(0, 64),
           role: ['user', 'assistant', 'system'].includes(m.role) ? m.role : 'user',
           text: String(m.text || '').slice(0, 40000),
-          images: Array.isArray(m.images) ? m.images.filter((x) => typeof x === 'string' && x.length < 1024).slice(0, 6) : undefined,
+          images: Array.isArray(m.images)
+            ? m.images.slice(0, 6).map((x) => (x && typeof x === 'object' ? { path: String(x.path || '').slice(0, 1024), name: String(x.name || '').slice(0, 200) } : null)).filter(Boolean)
+            : undefined,
           at: Number.isFinite(Number(m.at)) ? Number(m.at) : Date.now(),
-          model: m.model ? String(m.model).slice(0, 80) : undefined,
-          executed: Array.isArray(m.executed) ? m.executed.map((x) => String(x || '').slice(0, 2000)).slice(0, 20) : undefined,
-          hasCmd: m.hasCmd ? true : undefined,
+          usedModel: m.usedModel ? String(m.usedModel).slice(0, 80) : undefined,
+          execResults: Array.isArray(m.execResults) ? m.execResults.map((x) => String(x || '').slice(0, 2000)).slice(0, 20) : undefined,
+          execDone: m.execDone ? true : undefined,
+          isError: m.isError ? true : undefined,
+          retryText: m.retryText ? String(m.retryText).slice(0, 40000) : undefined,
         }));
       fs.mkdirSync(engine.dataDir, { recursive: true });
       fs.writeFileSync(captainHistoryFile(), JSON.stringify(safe), 'utf8');
@@ -824,10 +828,11 @@ function setupIpc() {
   h('launcher:closeAll', () => { multiLauncher.cleanupAll(); return { ok: true }; });
   h('projects:create', (list, opt) => engine.createProjects(list, opt));
   h('shot:approve', (id) => engine.approve(id));
-  h('shot:reject', (id, c) => engine.reject(id, c));
+  h('shot:reject', (id, c, refImageFile = '') => engine.reject(id, c, refImageFile));
   h('shot:retry', (id) => engine.retryFailed(id));
   h('shot:retryNoImage', (id) => engine.retryWithoutImage(id));
   h('shot:edit', (id, patch) => engine.editShot(id, patch));
+  h('project:launchVideos', (projectId, targetPlatform = '') => engine.launchProjectVideos(projectId, targetPlatform));
   h('settings:set', (p) => {
     if (!p || typeof p !== 'object') return;
     // 敏感凭据字段只能通过专属加密 IPC（llm:save / captain:saveLlm / gdrive:* / api:refreshPairCode）写入
@@ -1455,10 +1460,16 @@ function setupIpc() {
   h('commander:reversePrompt', async ({ filePath = '', mediaUrl = '', userHint = '' } = {}) => {
     const c = engine.state.settings.llm;
     if (!c || !c.key) throw new Error('请先到「设置」粘贴免费 Google Gemini API Key，即可使用爆款反推提词！');
+    const emitStep = (step) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('reverse:progress', { step, at: Date.now() });
+      }
+    };
     let actualPath = String(filePath || '').trim();
     let tempDownloaded = '';
     let tempCompressed = '';
     try {
+      const ffBin = ffmpegMgr.findFfmpeg(engine.dataDir).path || '';
       if (!actualPath && String(mediaUrl || '').trim()) {
         const fetched = await socialExtractor.fetchMediaFromUrl({
           rawUrl: String(mediaUrl).trim(),
@@ -1467,17 +1478,24 @@ function setupIpc() {
           BrowserWindow,
           session,
           allowSystemNetwork: engine.state.settings.allowSystemNetwork !== false,
+          ffmpegPath: ffBin,
+          allowInteractiveFallback: true,
+          onStep: emitStep,
         });
         tempDownloaded = fetched.file;
         actualPath = fetched.file;
       }
       if (!actualPath || !fs.existsSync(actualPath)) throw new Error('请选择本地爆款视频/图片，或粘贴有效链接');
       const ext = path.extname(actualPath).toLowerCase();
-      const isVideo = /\.(?:mp4|mov|webm|mkv)$/i.test(ext);
+      if (!/\.(?:mp4|mov|webm|mkv|m4v|png|jpe?g|webp|gif|bmp)$/i.test(ext)) {
+        throw new Error('仅支持视频（MP4/MOV/WebM/MKV）或图片（PNG/JPG/WebP）文件进行爆款反推');
+      }
+      const isVideo = /\.(?:mp4|mov|webm|mkv|m4v)$/i.test(ext);
       let targetFile = actualPath;
       if (isVideo) {
         const size = fs.statSync(actualPath).size;
         if (size > 10 * 1024 * 1024 || /\.(?:mov|mkv)$/i.test(ext)) {
+          emitStep('正在用 FFmpeg 极速压缩视频音画（保留原声）…');
           await ffmpegMgr.ensureFfmpeg(engine.dataDir, appFetch).catch(() => {});
           if (ffmpegMgr.findFfmpeg(engine.dataDir).path) {
             tempCompressed = path.join(engine.dataDir, 'assets', `rev_tmp_${Date.now()}.mp4`);
@@ -1489,6 +1507,7 @@ function setupIpc() {
           }
         }
       }
+      emitStep(isVideo ? '视频已就绪，Gemini 正在逐镜看片听声反推 90%+ 提示词…' : '图片已就绪，Gemini 正在深度解析构图与光影反推提示词…');
       const res = await llm.reversePromptFromMedia({
         key: dec(c.key),
         base: c.base,
@@ -1501,6 +1520,7 @@ function setupIpc() {
       activityLog && activityLog.add('ok', 'commander', `爆款反推提词完成：「${res.title}」（${res.durationEst || (isVideo ? '视频' : '图片')} · 模型 ${res.usedModel}）`);
       return { ok: true, filePath: actualPath, mediaType: isVideo ? 'video' : 'image', result: res };
     } finally {
+      emitStep('');
       if (tempDownloaded) { try { fs.unlinkSync(tempDownloaded); } catch { /* ignore */ } }
       if (tempCompressed) { try { fs.unlinkSync(tempCompressed); } catch { /* ignore */ } }
     }
@@ -1671,8 +1691,16 @@ function setupIpc() {
           activityLog && activityLog.add('ok', 'commander', m);
           results.push(`✅ ${m}`);
         } else if (act.action === 'save_script') {
-          const scriptText = String(act.script || act.content || act.text || '').trim().slice(0, 20000);
+          const scriptText = String(act.script || act.content || act.text || '').trim().slice(0, 40000);
           if (!scriptText) throw new Error('save_script 缺少剧本内容');
+          const curScript = String(engine.state.settings.scriptBible || '').trim();
+          // 防止队长偷懒用 200 字简短摘要覆盖掉老板刚发进来的完整几千字原版剧本！
+          if (!act.force && curScript.length >= 800 && scriptText.length < Math.min(600, Math.floor(curScript.length * 0.45))) {
+            const m = `🛡️ 已保护完整原版剧本（${curScript.length} 字），未允许队长用简短摘要（${scriptText.length} 字）覆盖`;
+            activityLog && activityLog.add('info', 'commander', m);
+            results.push(m);
+            continue;
+          }
           engine.setSettings({ scriptBible: scriptText });
           const m = `📌 已将定稿剧本锁定至「剧本圣经」（共 ${scriptText.length} 字），后续所有分镜生图、转视频与审片均永久以此为准`;
           activityLog && activityLog.add('ok', 'commander', m);

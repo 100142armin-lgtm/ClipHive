@@ -119,9 +119,90 @@ async function switchToStandardComposer(page) {
   return true;
 }
 
-/** 确保进入 Flow 的 /project/<uuid> 创作工作区（支持「每片独立干净专案」，避免老画布堆积几十个历史卡片导致卡顿串图） */
-async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = null, preferFresh = false } = {}) {
-  const savedUrl = project && project.flowProjectUrl && /\/project\/[0-9a-f-]{8,}/i.test(project.flowProjectUrl) ? project.flowProjectUrl : '';
+/** 按账号隔离每个 Flow 队员的独立专案网址，杜绝双号同片时 B 账号误开 A 账号私人 /project/ 链接被踢到 Google 选择账号页 */
+function flowAccountKey(account, email = '') {
+  const k = String((account && (account.id || account.email)) || email || '').trim().toLowerCase();
+  return k || 'default';
+}
+function getFlowProjectUrl(project, accountKey) {
+  if (!project || !accountKey) return '';
+  const map = project.flowProjectUrls && typeof project.flowProjectUrls === 'object' ? project.flowProjectUrls : null;
+  const u = map ? map[accountKey] : '';
+  return u && /\/project\/[0-9a-f-]{8,}/i.test(u) ? String(u) : '';
+}
+function setFlowProjectUrl(project, accountKey, url) {
+  if (!project || !accountKey || !url || !/\/project\/[0-9a-f-]{8,}/i.test(url)) return;
+  if (!project.flowProjectUrls || typeof project.flowProjectUrls !== 'object') project.flowProjectUrls = {};
+  project.flowProjectUrls[accountKey] = String(url).split('?')[0];
+}
+function clearFlowProjectUrl(project, accountKey) {
+  if (!project) return;
+  if (project.flowProjectUrls && accountKey) delete project.flowProjectUrls[accountKey];
+  if (project.flowProjectUrl) delete project.flowProjectUrl;
+}
+
+/** 自动处理 Google「選擇帳戶 / AccountChooser / SignOutOptions」页：自动点对应邮箱卡片或拉回 Flow 主页，绝不卡死超时 */
+async function handleGoogleAccountChooser(page, email = '', homeUrl = FLOW_HOME) {
+  const u = page.url();
+  if (!/accounts\.google\.com/i.test(u)) return false;
+  const safeHome = /\/project\//i.test(homeUrl) ? FLOW_HOME : (homeUrl || FLOW_HOME);
+  if (/SignOutOptions/i.test(u)) {
+    await page.load(safeHome, 30000).catch(() => {});
+    await sleep(1200);
+    return true;
+  }
+  // 即使 URL 不是 /SignOutOptions，若页面显示「管理您的 Google 账号/帳戶 + 退出/登出」且无密码框，说明本号已在线，直接拉回 Flow 主页
+  const isAlreadySignedInChooser = await page.eval(`(() => {
+    const hasInput = !!document.querySelector('input[type="email"], input[type="password"], input#identifierId');
+    if (hasInput) return false;
+    const txt = (document.body && document.body.innerText) || '';
+    return /(?:管理您的\\s*Google\\s*(?:账号|帳戶)|Manage your Google Account)/i.test(txt)
+      && /(?:退出|登出|Sign out)/i.test(txt);
+  })()`).catch(() => false);
+  if (isAlreadySignedInChooser) {
+    await page.load(safeHome, 30000).catch(() => {});
+    await sleep(1200);
+    return true;
+  }
+  if (/AccountChooser|oauthchooseaccount/i.test(u) || !/signin\/(?:v2|identifier|challenge)|ServiceLogin/i.test(u)) {
+    const pt = await page.eval(`((targetEmail) => {
+      const want = String(targetEmail || '').trim().toLowerCase();
+      const cards = Array.from(document.querySelectorAll('[data-identifier], [data-email], li[role="link"], div[role="link"], div[data-authuser]'));
+      const pick = (want && cards.find((el) => {
+        const id = (el.getAttribute('data-identifier') || el.getAttribute('data-email') || el.innerText || '').toLowerCase();
+        return id.includes(want);
+      })) || cards.find((el) => /@[a-z0-9.-]+\\.[a-z]{2,}/i.test(el.innerText || ''));
+      if (!pick) return null;
+      const r = pick.getBoundingClientRect();
+      return r.width > 20 && r.height > 20 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })(${JSON.stringify(email)})`).catch(() => null);
+    if (pt) {
+      await page.clickAt(pt.x, pt.y).catch(() => {});
+      await sleep(2500);
+      // 若点完邮箱卡片仍停在 accounts.google.com 且无登录输入框，直接拉回 Flow 主页
+      if (/accounts\.google\.com/i.test(page.url())) {
+        const stillNoInput = await page.eval(`!document.querySelector('input[type="email"], input[type="password"], input#identifierId')`).catch(() => false);
+        if (stillNoInput) {
+          await page.load(safeHome, 30000).catch(() => {});
+          await sleep(1200);
+        }
+      }
+      return true;
+    }
+    const hasLoginInput = await page.eval(`!!document.querySelector('input[type="email"], input[type="password"], input#identifierId')`).catch(() => false);
+    if (!hasLoginInput) {
+      await page.load(safeHome, 30000).catch(() => {});
+      await sleep(1200);
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 确保进入 Flow 的 /project/<uuid> 创作工作区（按账号隔离每片独立专案，杜绝跨账号串开私人专案导致被踢回选择账号页） */
+async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = null, preferFresh = false, email = '', accountKey = '' } = {}) {
+  const acctKey = accountKey || flowAccountKey(null, email);
+  let savedUrl = getFlowProjectUrl(project, acctKey);
   if (savedUrl) {
     if (!page.url().startsWith(savedUrl.split('?')[0])) {
       await page.load(savedUrl, 45000).catch(() => {});
@@ -138,9 +219,22 @@ async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = nul
   let lastClickAt = 0;
   let triedNewCount = 0;
 
+  let chooserTries = 0;
   while (Date.now() < deadline) {
     const u = page.url();
-    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(u)) return 'login';
+    if (/accounts\.google\.com/i.test(u)) {
+      // 若是加载 savedUrl 后被踢到 Google 账号页，说明该专案链接无权访问或已失效，立即作废并切回 FLOW_HOME！
+      if (savedUrl) {
+        clearFlowProjectUrl(project, acctKey);
+        savedUrl = '';
+      }
+      if (chooserTries < 3) {
+        chooserTries++;
+        const handled = await handleGoogleAccountChooser(page, email, FLOW_HOME);
+        if (handled) continue;
+      }
+      if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(u)) return 'login';
+    }
 
     await dismissWalkthrough(page);
 
@@ -162,7 +256,7 @@ async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = nul
     if (st.inPrj) {
       await switchToStandardComposer(page);
       if (project && /\/project\/[0-9a-f-]{8,}/i.test(page.url())) {
-        project.flowProjectUrl = page.url().split('?')[0];
+        setFlowProjectUrl(project, acctKey, page.url());
       }
       return 'ready';
     }
@@ -361,14 +455,28 @@ async function readQuota(win) {
   const waitEnd = Date.now() + 28000;
   let candidates = [];
   let retriedHome = false;
+  let quotaChooserTries = 0;
   while (Date.now() < waitEnd) {
-    if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(page.url())) throw new Error('LOGIN_EXPIRED');
+    if (/accounts\.google\.com/i.test(page.url())) {
+      if (quotaChooserTries < 2) {
+        quotaChooserTries++;
+        const handled = await handleGoogleAccountChooser(page, '', FLOW_HOME);
+        if (handled) continue;
+      }
+      if (/accounts\.google\.com\/(?:v3\/)?signin|ServiceLogin/i.test(page.url())) throw new Error('LOGIN_EXPIRED');
+    }
     await dismissWalkthrough(page);
     const probe = await page.eval(`((sels) => {
       const pts = [];
       const seen = new Set();
+      const isSignOutLink = (el) => {
+        if (!el) return false;
+        const a = el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null);
+        const href = (a && a.getAttribute('href')) || '';
+        return /accounts\\.google\\.com|SignOutOptions|AccountChooser|Logout/i.test(href);
+      };
       const pushEl = (el, tag) => {
-        if (!el) return;
+        if (!el || isSignOutLink(el)) return;
         const r = el.getBoundingClientRect();
         if (r.width < 16 || r.height < 16) return;
         const x = Math.round(r.left + r.width / 2);
@@ -383,8 +491,8 @@ async function readQuota(win) {
           for (const el of document.querySelectorAll(sel)) pushEl(el, sel);
         } catch {}
       }
-      // 仅作为末尾兜底，绝不抢在「帳戶詳細資料」之前
-      for (const el of document.querySelectorAll('button[aria-label*="帳戶"], button[aria-label*="账户"], button[aria-label*="Account" i], a[aria-label*="Google 帳戶"], a[aria-label*="Google Account" i]')) {
+      // 仅作为末尾兜底，绝不点 Google 账号跳转链接（<a> SignOutOptions 会把窗口踢出 Flow！）
+      for (const el of document.querySelectorAll('button[aria-label*="帳戶"], button[aria-label*="账户"], button[aria-label*="Account" i]')) {
         const r = el.getBoundingClientRect();
         if (r.top >= 0 && r.top < 140 && r.right > window.innerWidth - 360) pushEl(el, 'fallback-top-right');
       }
@@ -405,12 +513,16 @@ async function readQuota(win) {
   }
 
   try {
-    // 1. 依次点击精准候选按钮（优先「帳戶詳細資料」/ flow-header-user-icon，点偏到 Google 通用弹窗时自动关掉换下一个）
+    // 1. 依次点击精准候选按钮（优先「帳戶詳細資料」/ flow-header-user-icon，若误触跳转至 accounts.google.com 立即拉回 Flow）
     for (const pt of candidates.slice(0, 4)) {
       await closeOverlay();
       await page.clickAt(pt.x, pt.y);
       const got = await readOpenPanelCredits(4200);
       if (got) return got;
+      if (/accounts\.google\.com/i.test(page.url())) {
+        await page.load(FLOW_HOME, 25000).catch(() => {});
+        await sleep(1000);
+      }
     }
 
     // 2. 终极兜底：常规规则未命中时，请 Gemini 视觉定位右上角「帳戶詳細資料 / 点数面板」图标
@@ -423,6 +535,9 @@ async function readQuota(win) {
       await page.clickAt(vPt.x, vPt.y);
       const got = await readOpenPanelCredits(5000);
       if (got) return got;
+      if (/accounts\.google\.com/i.test(page.url())) {
+        await page.load(FLOW_HOME, 25000).catch(() => {});
+      }
     }
 
     const diag = await page.eval(`(() => {
@@ -809,9 +924,10 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
     try { onStep(stepText); } catch { /* ignore */ }
   };
 
-  const wantFreshProject = Boolean(project && !project.flowProjectUrl);
+  const acctKey = flowAccountKey(account, account && account.email ? account.email : '');
+  const wantFreshProject = Boolean(project && !getFlowProjectUrl(project, acctKey));
   markStep(wantFreshProject ? '1/6 创建独立干净专案' : '1/6 进入项目工作区');
-  const st = await ensureInProjectWorkspace(page, 45000, { project, preferFresh: wantFreshProject });
+  const st = await ensureInProjectWorkspace(page, 45000, { project, preferFresh: wantFreshProject, email: account && account.email ? account.email : '', accountKey: acctKey });
   if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
   if (st === 'login') return { ok: false, code: 'LOGIN_EXPIRED', message: 'Google Flow 登录态已失效，请重新登录' };
   if (st !== 'ready') return { ok: false, code: 'ERROR', message: 'Google Flow 创作工作区加载超时（仍停留在首页，未进入 /project/ 工作区）' };
@@ -822,12 +938,15 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
   // 清理上一段残留的首/尾帧槽位，避免串图（如上个项目的小羊残留到圣诞老人新片里！）
   await clearExistingFrames(page);
 
-  if (hasImage && stage === 'video') {
-    markStep('3/6 静默上传首帧原图');
+  if (hasImage) {
+    markStep(stage === 'image' ? '3/6 静默上传参考定妆图（以图锁图）' : '3/6 静默上传首帧原图');
     try {
       await uploadFirstFrame(page, shot.sourceImage);
     } catch (e) {
-      return { ok: false, code: 'ERROR', message: 'Google Flow 首帧图上传失败：' + String(e.message || e) };
+      // 视频阶段必须严格保证首帧图上传成功；生图阶段若平台未开放参考图槽位则优雅降级纯文生不卡死
+      if (stage === 'video') {
+        return { ok: false, code: 'ERROR', message: 'Google Flow 首帧图上传失败：' + String(e.message || e) };
+      }
     }
   }
 
@@ -1099,6 +1218,10 @@ module.exports = {
   platform: 'flow',
   SEL,
   parseFlowCreditsText,
+  flowAccountKey,
+  getFlowProjectUrl,
+  setFlowProjectUrl,
+  clearFlowProjectUrl,
   checkSession,
   readQuota,
   generate,

@@ -12,6 +12,9 @@ type ChatMsg = {
   parsed?: ParsedCmd | null;
   execResults?: string[] | null;
   execDone?: boolean;
+  isError?: boolean;
+  retryText?: string;
+  retryImages?: LocalFile[];
   at: number;
 };
 
@@ -111,21 +114,45 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
     const hasKey = !!(s.settings.llm?.hasKey || s.settings.captainLlm?.hasKey);
     const pinnedScriptLen = (s.settings.scriptBible || '').trim().length;
 
+    const isLikelyFullScript = (t: string) =>
+      t.length >= 400 && /镜头|分镜|旁白|剧本|screenplay|storyboard|master director|shot\s*0?1|scene\s*0?1|##\s*0?1/i.test(t);
+
     const sendMessage = async (textOverride?: string, imgsOverride?: LocalFile[], isSystemAlert = false) => {
       const text = (textOverride !== undefined ? textOverride : input).trim();
       const files = imgsOverride !== undefined ? imgsOverride : attached;
-      if ((!text && !files.length) || sendingRef.current) return;
+      if (!text && !files.length) return;
+
+      // 严禁系统自动告警抢答老板未得到回复的新剧本，也不清空老板的报错提示！
+      if (isSystemAlert) {
+        const lastNonSys = [...msgsRef.current].reverse().find((m) => m.role !== 'system');
+        const bossWaitingOrErrored = sendingRef.current || (lastNonSys && (lastNonSys.role === 'user' || lastNonSys.isError));
+        if (bossWaitingOrErrored) {
+          setMsgs((prev) => [...prev, {
+            id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: 'system',
+            text: `${text}\n（当前正在处理或等待老板上一条指令，本条监控仅作留痕展示，未打断队长对话）`,
+            at: Date.now(),
+          }]);
+          return;
+        }
+      }
+      if (sendingRef.current) return;
       if (!hasKey) {
         setErr('请先到「设置」粘贴免费 Google Gemini API Key，即可解锁 0 拒答内置原生队长！');
         return;
       }
 
-      setErr('');
+      if (!isSystemAlert) setErr('');
       sendingRef.current = true;
       setSending(true);
       if (textOverride === undefined) {
         setInput('');
         setAttached([]);
+      }
+
+      // 老板直接发来完整长剧本时，立刻自动把老板一字不差的完整原稿（非 200 字简短摘要！）锁进「📌 已锁剧本」，直接替换上一部旧剧本，彻底杜绝串台！
+      if (!isSystemAlert && isLikelyFullScript(text)) {
+        try { await window.hive.setSettings({ scriptBible: text.slice(0, 40000) }); } catch { /* ignore */ }
       }
 
       // 若用户附带了本地图片，把完整路径明确附进消息文本，方便队长写进 imageUrl / anchorImageUrl 直接派给队员！
@@ -148,7 +175,7 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
       try {
         // 告警与老板对话隔离：保留最近 28 条老板亲口指令与队长回复，系统突发告警最多仅留最新 2 条，绝不让告警刷屏冲掉老板剧本！
         const systemIds = new Set(nextHistory.filter((m) => m.role === 'system').slice(-2).map((m) => m.id));
-        const filtered = nextHistory.filter((m) => m.role !== 'system' || systemIds.has(m.id)).slice(-30);
+        const filtered = nextHistory.filter((m) => !m.isError && (m.role !== 'system' || systemIds.has(m.id))).slice(-30);
         const apiMessages = filtered.map((m, idx) => ({
           role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
           text: idx === filtered.length - 1 ? apiText : m.text + (m.images?.length ? `\n[附带本地图: ${m.images.map((x) => x.path).join(', ')}]` : ''),
@@ -169,6 +196,18 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
       } catch (e: unknown) {
         const m = String((e as { message?: string })?.message || e || '请求失败').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
         setErr(`❌ 内置队长暂未响应：${m}`);
+        if (!isSystemAlert) {
+          // 老板消息失败时直接留痕红框气泡 + 一键重发按钮，绝不被后续系统告警静默吞掉！
+          setMsgs((prev) => [...prev, {
+            id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: 'assistant',
+            text: `❌ 内置队长本轮未响应：${m}`,
+            isError: true,
+            retryText: text,
+            retryImages: files.length ? files : undefined,
+            at: Date.now(),
+          }]);
+        }
       } finally {
         sendingRef.current = false;
         setSending(false);
@@ -243,14 +282,18 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
             >
               {pinnedScriptLen > 0 ? `📌 已锁剧本 (${pinnedScriptLen}字)` : '📌 锁定剧本'}
             </button>
-            {msgs.length > 0 && (
+            {(msgs.length > 0 || pinnedScriptLen > 0) && (
               <button
                 className="btn ghost sm"
                 disabled={sending}
+                title="清空当前对话并自动解除上一部片子的「已锁剧本」，干净开启新片"
                 onClick={() => {
                   setMsgs([]);
                   setErr('');
                   window.hive.clearCaptainHistory().catch(() => {});
+                  if (pinnedScriptLen > 0) {
+                    window.hive.setSettings({ scriptBible: '' }).catch(() => {});
+                  }
                 }}
               >
                 🗑️ 新对话
@@ -299,7 +342,21 @@ const NativeCaptainPane = forwardRef<NativeCaptainHandle, { s: AppState; goSetti
                       ))}
                     </div>
                   )}
-                  <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6, fontSize: '.9rem' }}>{renderInlineBold(prose)}</div>
+                  <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6, fontSize: '.9rem', color: m.isError ? 'var(--bad)' : undefined }}>{renderInlineBold(prose)}</div>
+                  {m.isError && m.retryText && (
+                    <div className="row" style={{ marginTop: '.45rem' }}>
+                      <button
+                        className="btn sm"
+                        disabled={sending}
+                        onClick={() => {
+                          setMsgs((prev) => prev.filter((x) => x.id !== m.id));
+                          sendMessage(m.retryText, m.retryImages || []);
+                        }}
+                      >
+                        🔁 一键重发这条剧本给队长
+                      </button>
+                    </div>
+                  )}
                   {m.role === 'user' && m.text.length >= 300 && /镜头|分镜|旁白|剧本|shot\s*0?1/i.test(m.text) && (
                     <div className="row" style={{ marginTop: '.35rem', justifyContent: 'flex-end' }}>
                       <button

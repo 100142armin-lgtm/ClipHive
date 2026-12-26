@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import type { AppState } from '../types';
+import { formatLiveClock } from '../utils/time';
 
 type ReverseShot = { time: string; cn: string; en: string };
 type FissionVariant = { id: string; title: string; angle: string; cnPrompt: string; enPrompt: string; qcCriteria: string };
@@ -54,6 +55,9 @@ export default function ReversePrompt({
   const [mediaKind, setMediaKind] = useState<'video' | 'image'>('video');
   const [hint, setHint] = useState('');
   const [busy, setBusy] = useState(false);
+  const [busySince, setBusySince] = useState(0);
+  const [busyNow, setBusyNow] = useState(0);
+  const [stepMsg, setStepMsg] = useState('');
   const [err, setErr] = useState('');
   const [copied, setCopied] = useState('');
 
@@ -117,7 +121,18 @@ export default function ReversePrompt({
 
   useEffect(() => {
     window.hive.reverseEngineStatus().then(setEngineInfo).catch(() => {});
+    const off = window.hive.onReverseProgress?.((p) => {
+      setStepMsg(p?.step || '');
+    });
+    return () => { if (off) off(); };
   }, []);
+
+  useEffect(() => {
+    if (!busy || !busySince) return;
+    setBusyNow(Date.now());
+    const t = setInterval(() => setBusyNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [busy, busySince]);
 
   const saveHistory = (next: HistoryItem[]) => {
     const trimmed = next.slice(0, 18);
@@ -174,6 +189,9 @@ export default function ReversePrompt({
       return;
     }
     setBusy(true);
+    setBusySince(Date.now());
+    setBusyNow(Date.now());
+    setStepMsg(picked ? '正在准备本地素材并送入 Gemini 逐镜反推…' : '1/4 正在启动多通道抓片引擎（自动接入系统代理）…');
     setErr('');
     try {
       const r = await window.hive.commanderReversePrompt({
@@ -204,6 +222,8 @@ export default function ReversePrompt({
       setErr('❌ 反推提词失败：' + raw);
     } finally {
       setBusy(false);
+      setBusySince(0);
+      setStepMsg('');
     }
   };
 
@@ -430,8 +450,16 @@ export default function ReversePrompt({
           </div>
 
           <button className="btn" style={{ width: '100%', padding: '.68rem 1rem' }} disabled={busy || (!picked && !mediaUrl.trim())} onClick={runReverse}>
-            {busy ? '🧠 正在抓取并逐镜看片听声反推提示词（约 8~20 秒）…' : '✨ 一键反推 90%+ 还原提示词'}
+            {busy
+              ? `🧠 正在反推中（已耗时 ${formatLiveClock(Math.max(0, busyNow - busySince))} · 可放心切去其他页）…`
+              : '✨ 一键反推 90%+ 还原提示词'}
           </button>
+
+          {busy && stepMsg && (
+            <div className="note-box" style={{ fontSize: '.82rem', lineHeight: 1.5, borderColor: 'var(--accent)', color: 'var(--accent)' }}>
+              ⏳ {stepMsg}
+            </div>
+          )}
 
           {err && (
             <div className="note-box bad-t" style={{ fontSize: '.84rem', lineHeight: 1.55 }}>

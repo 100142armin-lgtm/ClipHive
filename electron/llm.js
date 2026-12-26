@@ -867,6 +867,25 @@ async function nativeCaptainChat({ key, base = '', model = '', captainModel = ''
   return withKeyPool(key, (singleKey) => _nativeCaptainChatSingle({ key: singleKey, base, model, captainModel, systemPrompt, messages, fetchFn }));
 }
 
+async function fetchWithTimeout(fetchFn, url, opts = {}, timeoutMs = 60000) {
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  try {
+    const call = fetchFn(url, ac ? { ...opts, signal: ac.signal } : opts);
+    return await Promise.race([
+      call,
+      new Promise((_, rej) => {
+        timer = setTimeout(() => {
+          try { if (ac) ac.abort(); } catch { /* ignore */ }
+          rej(new Error(`模型响应超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function _nativeCaptainChatSingle({ key, base = '', model = '', captainModel = '', systemPrompt = '', messages = [], fetchFn = fetch }) {
   const k = String(key || '').trim();
   if (!k) throw new Error('请先到「设置」填写免费 Google Gemini API Key，即可解锁内置原生队长！');
@@ -913,17 +932,27 @@ async function _nativeCaptainChatSingle({ key, base = '', model = '', captainMod
           generationConfig: { temperature: 0.4, maxOutputTokens: 16384 },
         };
         const bodyStr = JSON.stringify(payload);
-        let r = await fetchFn(baseUrl, {
-          method: 'POST',
-          headers: { 'x-goog-api-key': k, 'Content-Type': 'application/json' },
-          body: bodyStr,
-        });
-        if (r.status === 401 || r.status === 403) {
-          r = await fetchFn(`${baseUrl}?key=${encodeURIComponent(k)}`, {
+        let r;
+        try {
+          r = await fetchWithTimeout(fetchFn, baseUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'x-goog-api-key': k, 'Content-Type': 'application/json' },
             body: bodyStr,
-          });
+          }, 60000);
+          if (r.status === 401 || r.status === 403) {
+            r = await fetchWithTimeout(fetchFn, `${baseUrl}?key=${encodeURIComponent(k)}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: bodyStr,
+            }, 60000);
+          }
+        } catch (te) {
+          // 单模型 60 秒超时或网络波动：记录并立刻自动顺延切下一个可用模型，绝不死等 6 分钟！
+          lastStatus = 504;
+          lastTxt = String(te && te.message ? te.message : te);
+          lastHostIsVertex = isVert;
+          if (!firstStatus) { firstStatus = 504; firstTxt = lastTxt; firstHostIsVertex = isVert; }
+          continue;
         }
         if (r.ok) {
           const j = await r.json();
@@ -974,11 +1003,11 @@ async function _nativeCaptainChatSingle({ key, base = '', model = '', captainMod
       oaMsgs.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.text || '') });
     }
   }
-  const r = await fetchFn(cleanBase(base) + '/chat/completions', {
+  const r = await fetchWithTimeout(fetchFn, cleanBase(base) + '/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${k}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: targetModel, max_tokens: 6000, temperature: 0.4, messages: oaMsgs }),
-  });
+    body: JSON.stringify({ model: targetModel, max_tokens: 8192, temperature: 0.4, messages: oaMsgs }),
+  }, 60000);
   if (!r.ok) throw new Error(formatHttpError(r.status, targetModel, await r.text().catch(() => '')));
   const j = await r.json();
   const text = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '').trim();

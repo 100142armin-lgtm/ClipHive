@@ -186,18 +186,18 @@ export default function App() {
             onConsumePrompt={() => setQueuedPrompt(null)}
           />
         </div>
-        {tab !== 'commander' && (
+        <div style={{ display: tab === 'reverse' ? 'block' : 'none' }} className="page-shell">
+          <ReversePrompt
+            s={s}
+            goSettings={() => setTab('settings')}
+            onSendToCaptain={(text) => {
+              setQueuedPrompt({ id: Date.now(), text });
+              setTab('commander');
+            }}
+          />
+        </div>
+        {tab !== 'commander' && tab !== 'reverse' && (
           <div className="page-shell">
-            {tab === 'reverse' && (
-              <ReversePrompt
-                s={s}
-                goSettings={() => setTab('settings')}
-                onSendToCaptain={(text) => {
-                  setQueuedPrompt({ id: Date.now(), text });
-                  setTab('commander');
-                }}
-              />
-            )}
             {tab === 'review' && <Review s={s} goSettings={() => setTab('settings')} />}
             {tab === 'accounts' && <Accounts s={s} plats={plats} />}
             {tab === 'delivery' && <Delivery s={s} goSettings={() => setTab('settings')} />}
