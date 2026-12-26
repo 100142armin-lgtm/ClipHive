@@ -3,7 +3,7 @@ import type { AppState } from '../types';
 import { formatDuration, getProjectTimingSummary } from '../utils/time';
 
 type Prog = { active: boolean; fileIndex?: number; totalFiles?: number; fileName?: string; filePercent?: number; overallPercent?: number; speedMBs?: number; etaSec?: number | null };
-type Cache = { totalFiles: number; totalMB: number; cleanableFiles: number; cleanableMB: number; dataDir?: string };
+type Cache = { totalFiles: number; totalMB: number; cleanableFiles: number; cleanableMB: number; exportsFiles?: number; exportsMB?: number; dataDir?: string };
 type MergeItem = { key: string; name: string; file: string; source: 'project' | 'local' };
 
 const formatEta = (sec?: number | null) => {
@@ -18,6 +18,7 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
   const [msg, setMsg] = useState('');
   const [cacheMsg, setCacheMsg] = useState('');
   const [copiedId, setCopiedId] = useState<string>('');
+  const [composingId, setComposingId] = useState<string>('');
   const [listMsg, setListMsg] = useState('');
   const [mergeList, setMergeList] = useState<MergeItem[]>([]);
   const [mergeTitle, setMergeTitle] = useState('');
@@ -108,11 +109,16 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
     } finally { setBusy(false); }
   };
 
-  const clean = async () => {
+  const clean = async (includeExports = false) => {
+    if (includeExports && !confirm('确认连同本地 exports/ 文件夹里的全部历史成片与单镜素材包一并清空吗？\n（删除后无法恢复，请确保需要的视频已经拷走或上传云盘）')) {
+      return;
+    }
     setBusy(true);
     try {
-      const res = await window.hive.cacheClean();
-      setCacheMsg(`🧹 已清理 ${res.deletedFiles} 个文件，释放 ${res.freedMB} MB（最终成片已保留）`);
+      const res = await window.hive.cacheClean({ includeExports });
+      setCacheMsg(includeExports
+        ? `🧹 已彻底清空缓存与 exports 成片目录：共删除 ${res.deletedFiles} 个文件，释放 ${res.freedMB} MB`
+        : `🧹 已清理 ${res.deletedFiles} 个中间缓存文件，释放 ${res.freedMB} MB（exports 成片已保留）`);
       refreshCache();
     } catch (e: unknown) {
       setCacheMsg('❌ 清理失败：' + (e instanceof Error ? e.message : String(e)));
@@ -189,18 +195,20 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
 
         <div className="card">
           <h3>🧹 本地素材清理</h3>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
-            <span className="muted">总占用 <b>{cache?.totalMB ?? '…'} MB</b></span>
-            <span className="muted">可清理 <b style={{ color: 'var(--accent)' }}>{cache?.cleanableMB ?? '…'} MB</b></span>
+          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '.4rem' }}>
+            <span className="muted">中间缓存 <b>{cache?.totalMB ?? '…'} MB</b>（可清 <b style={{ color: 'var(--accent)' }}>{cache?.cleanableMB ?? '…'} MB</b>）</span>
+            <span className="muted">成片目录 exports <b>{cache?.exportsMB ?? '0'} MB</b>（{cache?.exportsFiles ?? 0} 个）</span>
           </div>
           {cache?.dataDir && <div className="path-chip" style={{ margin: '.5rem 0' }} title={cache.dataDir}>{cache.dataDir}</div>}
           <label className="check-row">
             <input type="checkbox" checked={!!s.settings.autoCleanAssets} onChange={(e) => window.hive.setSettings({ autoCleanAssets: e.target.checked })} />
             成片合成后自动清理下载素材与中间片段
           </label>
-          <div className="row" style={{ marginTop: '.6rem' }}>
-            <button className="btn ghost sm" onClick={() => window.hive.openCacheDir('')}>📂 打开缓存文件夹</button>
-            <button className="btn bad sm" disabled={busy} onClick={clean}>🗑️ 一键清空缓存</button>
+          <div className="row" style={{ marginTop: '.6rem', flexWrap: 'wrap', gap: '.4rem' }}>
+            <button className="btn ghost sm" onClick={() => window.hive.openCacheDir('assets')}>📂 打开中间缓存</button>
+            <button className="btn ghost sm" onClick={() => window.hive.openCacheDir('exports')}>📂 打开 exports 成片</button>
+            <button className="btn bad sm" disabled={busy} onClick={() => clean(false)}>🗑️ 清空中间缓存</button>
+            <button className="btn ghost sm" style={{ borderColor: 'var(--bad)', color: 'var(--bad)' }} disabled={busy} onClick={() => clean(true)}>🧹 清空缓存+exports</button>
           </div>
           {cacheMsg && <div className="note-box">{cacheMsg}</div>}
         </div>
@@ -300,6 +308,8 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
             <div style={{ minWidth: 0, flex: 1 }}>
               <div className="row" style={{ gap: '.4rem', flexWrap: 'nowrap' }}>
                 {p.platform === 'merge' && <span className="tag t-running">✂️ 合并长片</span>}
+                {p.deliveryMode === 'clips_only' && <span className="tag t-review">🎞️ 单镜素材包 ({p.exportedFiles?.length || p.shots.length} 镜)</span>}
+                {(p.deliveryMode === 'image_only' || p.imageOnly) && <span className="tag t-running">🖼️ 首帧图包 ({p.exportedFiles?.length || p.shots.length} 张)</span>}
                 {pickedIdx >= 0 && <span className="tag t-approved">第 {pickedIdx + 1} 段</span>}
                 <b style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={p.title}>{p.title}</b>
                 {(() => {
@@ -314,8 +324,29 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
               </div>
               {p.cloudError && <span className="bad-t" style={{ fontSize: '.82rem' }}>{p.cloudError}</span>}
             </div>
-            {p.cloudLink ? <span className="tag t-approved">已上云</span> : <span className="tag t-queued">未上云</span>}
-            <button className="btn ghost sm" onClick={() => window.hive.reveal(p.finalFile as string)}>📂 本地原片</button>
+            {p.cloudLink ? <span className="tag t-approved">已上云</span> : <span className="tag t-queued">{p.deliveryMode === 'clips_only' ? '单镜已归档' : '未上云'}</span>}
+            <button className="btn ghost sm" onClick={() => window.hive.reveal((p.exportedDir || p.finalFile) as string)}>
+              {p.exportedDir ? '📂 打开素材夹' : '📂 本地原片'}
+            </button>
+            {p.deliveryMode === 'clips_only' && (
+              <button
+                className="btn sm"
+                disabled={composingId === p.id}
+                title="临时决定不进剪映？一键把这套单镜原片合成为完整成片 MP4"
+                onClick={async () => {
+                  setComposingId(p.id);
+                  setListMsg(`⏳ 正在为「${p.title}」一键补拼完整成片…`);
+                  try {
+                    const r = await window.hive.composeProjectNow(p.id);
+                    setListMsg(r.ok ? `✅ 「${p.title}」已补拼合成完整 MP4 成片！` : `⚠️ 补拼失败：${r.error || '未知错误'}`);
+                  } finally {
+                    setComposingId('');
+                  }
+                }}
+              >
+                {composingId === p.id ? '⏳ 拼片中…' : '⚡ 一键补拼成片'}
+              </button>
+            )}
             {p.burnedVideoFile && (
               <button className="btn ghost sm" title="打开硬烧录字幕版 MP4" onClick={() => window.hive.reveal(p.burnedVideoFile as string)}>
                 🎬 字幕版

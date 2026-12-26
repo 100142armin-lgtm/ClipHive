@@ -453,30 +453,88 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, al
       return res;
     },
     async compose({ project, dataDir, settings = {}, log = () => {} }) {
-      const safeTitle = project.title.replace(/[\\/:*?"<>|]/g, '_');
-      if (project.imageOnly || project.shots.every((s) => s.imageOnly)) {
-        const latestImg = project.shots.map((s) => s.versions.filter((v) => v.stage === 'image').pop()).filter(Boolean).pop();
-        if (!latestImg || !latestImg.file) throw new Error('未找到可导出的图片成品');
-        const ext = path.extname(latestImg.file) || '.png';
-        const out = path.join(dataDir, 'exports', `${safeTitle}${ext}`);
-        fs.mkdirSync(path.dirname(out), { recursive: true });
-        fs.copyFileSync(latestImg.file, out);
-        return out;
+      const safeTitle = String(project.title || 'output').replace(/[\\/:*?"<>|]/g, '_').replace(/\.+/g, (m) => (m.length > 1 ? '_' : m)).replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 120) || 'output';
+      const exportsRoot = path.resolve(dataDir, 'exports');
+      fs.mkdirSync(exportsRoot, { recursive: true });
+      const dMode = project.deliveryMode || (project.imageOnly || project.shots.every((s) => s.imageOnly) ? 'image_only' : 'final_video');
+
+      // 1. 「🖼️ 仅出图」模式：单张直接输出，多张自动按 S01~SN 归档至同名文件夹
+      if (dMode === 'image_only' || project.imageOnly || project.shots.every((s) => s.imageOnly)) {
+        const imgs = project.shots
+          .map((s) => ({ shot: s, ver: (s.versions || []).filter((v) => v.stage === 'image' && v.file).pop() }))
+          .filter((x) => x.ver && x.ver.file && fs.existsSync(x.ver.file));
+        if (!imgs.length) throw new Error('未找到可导出的图片成品');
+        const safeImgExt = (f) => {
+          const e = path.extname(String(f || '')).toLowerCase();
+          return /^\.(?:png|jpe?g|webp|gif|bmp)$/.test(e) ? e : '.png';
+        };
+        if (imgs.length === 1) {
+          const ext = safeImgExt(imgs[0].ver.file);
+          const out = path.join(exportsRoot, `${safeTitle}${ext}`);
+          fs.copyFileSync(imgs[0].ver.file, out);
+          return { finalFile: out, exportedDir: null, exportedFiles: [out], deliveryMode: 'image_only', postProcessNotes: ['已导出单张高清首帧图'] };
+        }
+        const dir = path.resolve(exportsRoot, safeTitle);
+        if (!dir.startsWith(exportsRoot + path.sep)) throw new Error('归档路径越界');
+        fs.mkdirSync(dir, { recursive: true });
+        const exportedFiles = [];
+        for (const item of imgs) {
+          const ext = safeImgExt(item.ver.file);
+          const num = String(item.shot.index).padStart(2, '0');
+          const dest = path.join(dir, `S${num}_镜头${item.shot.index}${ext}`);
+          fs.copyFileSync(item.ver.file, dest);
+          exportedFiles.push(dest);
+        }
+        return {
+          finalFile: exportedFiles[0],
+          exportedDir: dir,
+          exportedFiles,
+          deliveryMode: 'image_only',
+          postProcessNotes: [`仅出图模式：已将 ${exportedFiles.length} 张高清首帧图按序归档至同名文件夹「${safeTitle}」`],
+        };
       }
+
       const clips = project.shots.map((s) => ({
-        file: s.versions.filter((v) => v.stage === 'video').pop().file,
+        shot: s,
+        file: (s.versions || []).filter((v) => v.stage === 'video' && v.file).pop()?.file || '',
         voiceover: s.voiceover || '',
-      }));
+      })).filter((c) => c.file && fs.existsSync(c.file));
+      if (!clips.length) throw new Error('未找到可导出的视频片段');
+
+      // 2. 「🎞️ 仅出单镜」模式：零二次压制，直接把每镜无损原片按 S01~SN 归档至同名文件夹供剪映/PR 精剪！
+      if (dMode === 'clips_only') {
+        const dir = path.resolve(exportsRoot, safeTitle);
+        if (!dir.startsWith(exportsRoot + path.sep)) throw new Error('归档路径越界');
+        fs.mkdirSync(dir, { recursive: true });
+        const exportedFiles = [];
+        for (const c of clips) {
+          const rawExt = path.extname(String(c.file || '')).toLowerCase();
+          const ext = /^\.(?:mp4|mov|webm|mkv|m4v)$/.test(rawExt) ? rawExt : '.mp4';
+          const num = String(c.shot.index).padStart(2, '0');
+          const dest = path.join(dir, `S${num}_镜头${c.shot.index}${ext}`);
+          fs.copyFileSync(c.file, dest);
+          exportedFiles.push(dest);
+        }
+        return {
+          finalFile: exportedFiles[0],
+          exportedDir: dir,
+          exportedFiles,
+          deliveryMode: 'clips_only',
+          postProcessNotes: [`仅出单镜模式（未拼片、零二次压缩）：已无损归档 ${exportedFiles.length} 个分镜原片至文件夹「${safeTitle}」，可直接拖入剪映/PR 精剪`],
+        };
+      }
+
+      // 3. 「🎬 完整成片」模式：正常 FFmpeg 拼片 + 去气口 + 字幕归档
       const files = clips.map((c) => c.file);
-      const out = path.join(dataDir, 'exports', `${safeTitle}.mp4`);
-      fs.mkdirSync(path.dirname(out), { recursive: true });
+      const out = path.join(exportsRoot, `${safeTitle}.mp4`);
       const wantTrim = Boolean(settings && settings.trimBreath);
       const subMode = settings && ['srt', 'dual'].includes(settings.subtitleMode) ? settings.subtitleMode : 'off';
       if ((files.length > 1 || wantTrim || subMode !== 'off') && ensureFfmpegFn) {
         await ensureFfmpegFn().catch(() => {});
       }
       if (!wantTrim && subMode === 'off') {
-        return ffmpegConcat(files, out);
+        const merged = await ffmpegConcat(files, out);
+        return { finalFile: merged, exportedDir: null, exportedFiles: [merged], deliveryMode: 'final_video', postProcessNotes: [] };
       }
       const ppRes = await postProcess.composeWithPostProcess({
         clips,
@@ -494,7 +552,7 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, al
         subtitleFile: srtItem ? srtItem.file : null,
         burnedVideoFile: burnedItem ? burnedItem.file : null,
         safeTitle,
-        exportsDir: path.join(dataDir, 'exports'),
+        exportsDir: exportsRoot,
       });
       const notes = [...(ppRes.notes || [])];
       if (bundled.bundledDir) {
@@ -505,6 +563,9 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, al
         subtitleFile: bundled.subtitleFile,
         burnedVideoFile: bundled.burnedVideoFile,
         bundledDir: bundled.bundledDir,
+        exportedDir: bundled.bundledDir || null,
+        exportedFiles: [bundled.finalFile, bundled.subtitleFile, bundled.burnedVideoFile].filter(Boolean),
+        deliveryMode: 'final_video',
         postProcessNotes: notes,
       };
     },

@@ -740,9 +740,18 @@ function setupIpc() {
   h('account:add', (a) => engine.addAccount({ ...a, password: a.password ? enc(a.password) : '', totp: a.totp ? enc(a.totp) : '' }));
   h('account:addBulk', (payload) => engine.addAccountsBulk(payload));
   h('account:update', (id, patch) => {
+    if (!patch || typeof patch !== 'object') return;
     const next = { ...patch };
+    // 禁止渲染端篡改账号主键、所属平台或内部并发令牌
+    delete next.id;
+    delete next.platform;
+    delete next._runToken;
+    delete next.busy;
+    delete next.busySince;
     if (next.password) next.password = enc(next.password); else delete next.password;
     if (next.totp !== undefined) next.totp = next.totp ? enc(next.totp) : '';
+    if (next.flowModel !== undefined) next.flowModel = String(next.flowModel || '').trim().slice(0, 100);
+    if (next.flowProject !== undefined) next.flowProject = String(next.flowProject || '').trim().slice(0, 300);
     engine.updateAccount(id, next);
   });
   h('account:totp', (id) => {
@@ -833,6 +842,7 @@ function setupIpc() {
   h('shot:retryNoImage', (id) => engine.retryWithoutImage(id));
   h('shot:edit', (id, patch) => engine.editShot(id, patch));
   h('project:launchVideos', (projectId, targetPlatform = '') => engine.launchProjectVideos(projectId, targetPlatform));
+  h('project:composeNow', (projectId) => engine.composeProjectNow(projectId));
   h('settings:set', (p) => {
     if (!p || typeof p !== 'object') return;
     // 敏感凭据字段只能通过专属加密 IPC（llm:save / captain:saveLlm / gdrive:* / api:refreshPairCode）写入
@@ -1307,9 +1317,12 @@ function setupIpc() {
     };
   });
   h('cache:stats', () => ({ ...engine.getCacheStats(), dataDir: engine.dataDir }));
-  h('cache:clean', () => {
-    const res = engine.cleanAllUnusedAssets();
-    activityLog && activityLog.add('ok', 'system', `手动清理缓存：删掉 ${res.deletedFiles} 个素材/中间文件，释放 ${res.freedMB} MB 磁盘空间`);
+  h('cache:clean', (opt = {}) => {
+    const includeExports = Boolean(opt && opt.includeExports);
+    const res = engine.cleanAllUnusedAssets({ includeExports });
+    activityLog && activityLog.add('ok', 'system', includeExports
+      ? `手动清空缓存与历史成片（exports）：删掉 ${res.deletedFiles} 个文件，释放 ${res.freedMB} MB 磁盘空间`
+      : `手动清理缓存：删掉 ${res.deletedFiles} 个素材/中间文件，释放 ${res.freedMB} MB 磁盘空间`);
     return res;
   });
   h('cache:openDir', (sub = '') => {
@@ -1775,20 +1788,28 @@ function setupIpc() {
               useTailFrame: useTail,
             });
           }
+          const rawDelivery = String(act.deliveryMode || act.delivery_mode || '').trim().toLowerCase();
+          const deliveryMode = ['image_only', 'clips_only', 'final_video'].includes(rawDelivery)
+            ? rawDelivery
+            : (act.imageOnly ? 'image_only' : (engine.state.settings.deliveryMode || 'final_video'));
+          const effWithImage = deliveryMode === 'image_only' ? true : wantWithImage;
           const ids = engine.createProjects([{
             title,
             platform,
-            withImage: wantWithImage,
+            withImage: effWithImage,
+            imageOnly: deliveryMode === 'image_only',
+            deliveryMode,
             lockPlatform: true,
             strictPlatform,
             characterProfile,
             qcCriteria,
             sourceImages: anchorFiles,
             shots: builtShots,
-          }], { platform, withImage: wantWithImage, lockPlatform: true, strictPlatform });
+          }], { platform, withImage: effWithImage, imageOnly: deliveryMode === 'image_only', deliveryMode, lockPlatform: true, strictPlatform });
           if (ids.length && engine.paused) engine.setPaused(false);
-          const modeDesc = wantWithImage ? '先全镜生首帧图→过图自动原地图转视频一条龙' : '自动尾帧/首帧接力';
-          const m = `${pf.note ? pf.note + '；' : ''}队长串联建片：「${title}」（共 ${builtShots.length} 个镜头，锁死 [${byId(platform)?.name || platform}] 池，${modeDesc}${anchorFiles.length ? ` + ${anchorFiles.length}张人物基准原图锁脸` : ''}${characterProfile ? ' + 已注入固定人物资产铁面审片' : ''}${qcCriteria ? ' + 已绑定老板验收标准' : ''}）`;
+          const endDesc = deliveryMode === 'image_only' ? '【仅出图·过图即止】' : deliveryMode === 'clips_only' ? '【仅出单镜·不拼片】' : '【自动拼成完整成片】';
+          const modeDesc = effWithImage ? '先全镜生首帧图' : '自动尾帧/首帧接力';
+          const m = `${pf.note ? pf.note + '；' : ''}队长串联建片：「${title}」（共 ${builtShots.length} 个镜头，锁死 [${byId(platform)?.name || platform}] 池，${modeDesc} · ${endDesc}${anchorFiles.length ? ` + ${anchorFiles.length}张人物基准原图锁脸` : ''}${characterProfile ? ' + 已注入固定人物资产铁面审片' : ''}${qcCriteria ? ' + 已绑定老板验收标准' : ''}）`;
           activityLog && activityLog.add('ok', 'commander', m);
           results.push(`🎬 ${m}`);
         } else if (act.action === 'create_jobs') {

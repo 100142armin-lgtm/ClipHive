@@ -7,7 +7,7 @@ contextBridge.exposeInMainWorld('hive', {
   loginAccount: call('account:login'), markLoggedIn: call('account:markLoggedIn'), clearCooldown: call('account:clearCooldown'), workerScreenshot: call('worker:screenshot'), getTotp: call('account:totp'),
   checkQuota: call('account:checkQuota'), checkAllQuotas: call('account:checkAllQuotas'), refreshPairCode: call('api:refreshPairCode'),
   launcherInfo: call('launcher:info'), launchIncognito: call('launcher:open'), closeIncognito: call('launcher:closeAll'),
-  createProjects: call('projects:create'), approve: call('shot:approve'), reject: call('shot:reject'), retry: call('shot:retry'), retryNoImage: call('shot:retryNoImage'), editShot: call('shot:edit'), launchProjectVideos: call('project:launchVideos'),
+  createProjects: call('projects:create'), approve: call('shot:approve'), reject: call('shot:reject'), retry: call('shot:retry'), retryNoImage: call('shot:retryNoImage'), editShot: call('shot:edit'), launchProjectVideos: call('project:launchVideos'), composeProjectNow: call('project:composeNow'),
   setSettings: call('settings:set'), detectKey: call('llm:detect'), saveLlm: call('llm:save'), testVisualLlm: call('llm:testVisual'), storyboard: call('llm:storyboard'),
   loadSheet: call('sheet:load'), loadCsv: call('sheet:loadCsv'), formatExportName: call('sheet:formatName'), prepareSheetRow: call('sheet:prepare'),
   reveal: call('open'), openUrl: call('open:url'), apiInfo: call('api:info'),

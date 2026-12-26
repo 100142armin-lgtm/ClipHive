@@ -65,12 +65,24 @@ function formatQuota(a: Account, p?: Platform) {
   if (a.platform === 'flow' && q && typeof q.remainingCredits === 'number') {
     return `剩余 ${q.remainingCredits} 点${q.resetsOn ? ` · 重置 ${q.resetsOn}` : ''}`;
   }
+  if ((a.platform === 'dreamina' || a.platform === 'vidu') && q && typeof q.remainingCredits === 'number') {
+    return `剩余 ${q.remainingCredits} 积分`;
+  }
   if (!q || q.usedPercent === undefined || q.usedPercent === null) return `预估剩余 ${a.credits} ${unit}`;
   const parts = [`本周已用 ${q.usedPercent}%`];
   if (q.resetsOn) parts.push(`重置 ${q.resetsOn}`);
   if (q.additional && q.additional.remainingLabel) parts.push(`额外：${q.additional.remainingLabel}`);
   return parts.join(' · ');
 }
+
+const FLOW_MODEL_PRESETS = [
+  { value: '', label: '跟随 Flow 平台默认' },
+  { value: 'Veo 3.1 - Lite [Lower Priority]', label: 'Veo 3.1 - Lite [Lower Priority]（推荐 · 0 点数）' },
+  { value: 'Veo 3.1 - Lite', label: 'Veo 3.1 - Lite' },
+  { value: 'Omni 1.2 Flash', label: 'Omni 1.2 Flash' },
+  { value: 'Veo 3.1 - Fast', label: 'Veo 3.1 - Fast' },
+  { value: 'Veo 3.1 - Quality', label: 'Veo 3.1 - Quality' },
+];
 
 export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] }) {
   const [poolTab, setPoolTab] = useState<string>('all');
@@ -82,7 +94,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
   const [editing, setEditing] = useState<Account | null>(null);
-  const [ef, setEf] = useState({ email: '', displayName: '', proxy: '', totp: '', clearTotp: false });
+  const [ef, setEf] = useState({ email: '', displayName: '', proxy: '', totp: '', clearTotp: false, flowModelPreset: '', flowModelCustom: '', flowProject: '' });
 
   // 批量添加表单默认在无账号时自动展开，有账号时可一键展开
   const [showAddForm, setShowAddForm] = useState(s.accounts.length === 0);
@@ -151,7 +163,9 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
         ? `还剩 ${r.quota.remainingSec} 秒`
         : a.platform === 'flow' && r.quota?.remainingCredits != null
           ? `剩余 ${r.quota.remainingCredits} 点`
-          : `本周已用 ${r.quota?.usedPercent ?? 0}%`;
+          : (a.platform === 'dreamina' || a.platform === 'vidu') && r.quota?.remainingCredits != null
+            ? `剩余 ${r.quota.remainingCredits} 积分`
+            : `本周已用 ${r.quota?.usedPercent ?? 0}%`;
       flash(r.ok ? `✅ ${a.displayName || a.email} 额度与头像已刷新（${detail}）` : `⚠ ${a.email}：${r.error}`);
     } finally { setCheckingId(null); }
   };
@@ -167,7 +181,18 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
 
   const openEdit = (a: Account) => {
     setEditing(a);
-    setEf({ email: a.email, displayName: a.displayName || '', proxy: a.proxy || '', totp: '', clearTotp: false });
+    const savedModel = String(a.flowModel || '').trim();
+    const isPreset = FLOW_MODEL_PRESETS.some((x) => x.value === savedModel);
+    setEf({
+      email: a.email,
+      displayName: a.displayName || '',
+      proxy: a.proxy || '',
+      totp: '',
+      clearTotp: false,
+      flowModelPreset: isPreset ? savedModel : '__custom__',
+      flowModelCustom: isPreset ? '' : savedModel,
+      flowProject: a.flowProject || '',
+    });
   };
 
   const saveEdit = async () => {
@@ -177,6 +202,10 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
       displayName: ef.displayName.trim(),
       proxy: ef.proxy.trim(),
     };
+    if (editing.platform === 'flow') {
+      patch.flowModel = (ef.flowModelPreset === '__custom__' ? ef.flowModelCustom : ef.flowModelPreset).trim();
+      patch.flowProject = ef.flowProject.trim();
+    }
     if (ef.clearTotp) patch.totp = '';
     else if (ef.totp.trim()) patch.totp = ef.totp.trim();
     await window.hive.updateAccount(editing.id, patch);
@@ -200,7 +229,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
           const list = s.accounts.filter((a) => a.platform === p.id);
           const ready = list.filter((a) => a.enabled && a.loggedIn && (!a.cooldownUntil || a.cooldownUntil <= Date.now())).length;
           const totalCredits = list.reduce((n, a) => n + (a.enabled ? a.credits : 0), 0);
-          const maxCap = Math.max(1, list.length * (p.id === 'muse' ? 100 : p.id === 'vids' ? 500 : p.id === 'flow' ? 1000 : 10));
+          const maxCap = Math.max(1, list.length * (p.id === 'muse' ? 100 : p.id === 'vids' ? 500 : p.id === 'flow' ? 1000 : p.id === 'dreamina' ? 500 : 10));
           const pct = list.length ? Math.min(100, Math.round((totalCredits / maxCap) * 100)) : 0;
           const active = poolTab === p.id;
           return (
@@ -422,6 +451,20 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
                         {a.displayName && (
                           <div className="muted" style={{ fontSize: '.8rem', wordBreak: 'break-all' }}>{a.email}</div>
                         )}
+                        {a.platform === 'flow' && (a.flowModel || a.flowProject) && (
+                          <div className="row" style={{ gap: '.3rem', marginTop: '.28rem', flexWrap: 'wrap' }}>
+                            {a.flowModel && (
+                              <span className="tag t-approved" style={{ fontSize: '.7rem' }} title={`固定视频模型：${a.flowModel}`}>
+                                🎛️ {a.flowModel}
+                              </span>
+                            )}
+                            {a.flowProject && (
+                              <span className="tag t-running" style={{ fontSize: '.7rem' }} title={`团队专属专案：${a.flowProject}`}>
+                                📌 {/^https?:\/\//i.test(a.flowProject) ? '专属专案直链' : a.flowProject}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -505,6 +548,38 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
             <input value={ef.email} onChange={(e) => setEf({ ...ef, email: e.target.value })} />
             <label>独立代理（留空则默认走系统代理 / VPN）</label>
             <input value={ef.proxy} placeholder="例：http://127.0.0.1:7891 或 socks5://127.0.0.1:1080" onChange={(e) => setEf({ ...ef, proxy: e.target.value })} />
+            {editing.platform === 'flow' && (
+              <div style={{ marginTop: '.75rem', padding: '.7rem .8rem', borderRadius: '.65rem', background: 'var(--bg)', border: '1px solid var(--line)' }}>
+                <div style={{ fontWeight: 700, fontSize: '.86rem', marginBottom: '.35rem' }}>🎛️ Google Flow 账号专属配置</div>
+                <label style={{ marginTop: '.25rem' }}>固定视频生成模型（选上后本号每次生片自动锁定该模型）</label>
+                <select
+                  value={ef.flowModelPreset}
+                  onChange={(e) => setEf({ ...ef, flowModelPreset: e.target.value })}
+                >
+                  {FLOW_MODEL_PRESETS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                  <option value="__custom__">✏️ 手动输入自定义模型名…</option>
+                </select>
+                {ef.flowModelPreset === '__custom__' && (
+                  <input
+                    style={{ marginTop: '.4rem' }}
+                    value={ef.flowModelCustom}
+                    placeholder="输入 Flow 下拉框中显示的模型全名，例：Veo 3.1 - Lite [Lower Priority]"
+                    onChange={(e) => setEf({ ...ef, flowModelCustom: e.target.value })}
+                  />
+                )}
+                <label style={{ marginTop: '.55rem' }}>📌 专属专案名 / 专案链接（团队共用付费号防串画布，留空则自动新建）</label>
+                <input
+                  value={ef.flowProject}
+                  placeholder="填专案名（如：小王-天国系列）或直贴 https://flow.google.com/project/..."
+                  onChange={(e) => setEf({ ...ef, flowProject: e.target.value })}
+                />
+                <div className="muted" style={{ fontSize: '.75rem', marginTop: '.25rem', lineHeight: 1.45 }}>
+                  提示：直接粘贴自己专属专案的浏览器链接最稳最快；填专案名称时软件会自动在 Flow 首页按名精准查找进入，找不到绝不乱进同事画布。
+                </div>
+              </div>
+            )}
             <details style={{ marginTop: '.7rem' }}>
               <summary className="muted" style={{ cursor: 'pointer', fontSize: '.85rem' }}>高级：可选 2FA 动态码密钥（通常不需要填）</summary>
               <label>二步验证密钥 2FA / TOTP（{editing.hasTotp ? '已配置，留空保持不变' : '未配置'}）</label>

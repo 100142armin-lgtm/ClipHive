@@ -39,11 +39,15 @@ test('解析中文 Muse 使用情况：周额度 100% 但有额外词元时仍�
   assert.equal(q.credits, 50); // 仍保留可用分数，不误杀账号
 });
 
-test('Muse 提示词拼装（有首帧图 vs 纯文生视频）', () => {
-  const p1 = muse.buildMusePrompt('video', { sourceImage: 'a.jpg', videoPrompt: 'push in' });
+test('Muse 提示词拼装（有首帧图 vs 纯文生视频 + 强制 9:16/16:9 画幅锁定）', () => {
+  const p1 = muse.buildMusePrompt('video', { sourceImage: 'a.jpg', videoPrompt: 'push in' }, '9:16');
   assert.match(p1, /Animate the attached image into a short video, using it as the first frame: push in/);
-  const p2 = muse.buildMusePrompt('video', { sourceImage: '', videoPrompt: 'push in' });
-  assert.equal(p2, 'Generate a short video: push in');
+  assert.match(p1, /9:16 vertical portrait/i);
+  const p2 = muse.buildMusePrompt('video', { sourceImage: '', videoPrompt: 'push in' }, '9:16');
+  assert.match(p2, /^Generate a short video: push in\./);
+  assert.match(p2, /9:16 vertical portrait/i);
+  const p3 = muse.buildMusePrompt('video', { sourceImage: '', videoPrompt: 'push in' }, '16:9');
+  assert.match(p3, /16:9 horizontal widescreen/i);
 });
 
 test('精准拦截 Muse 方形短时头像动画，不误杀真实生成的 16:9 / 9:16 成片', () => {

@@ -33,12 +33,18 @@ function pickAccount(accounts, allowedPlatforms, stage, excludeIds = []) {
   return cands[0] || null;
 }
 
-function createProject({ title, shots, platform = '', platforms = [], withImage = true, imageOnly = false, cnText = '', origScript = '', sourceImages = [], characterProfile = '', qcCriteria = '', lockPlatform = true, strictPlatform = false, sheetUrl = '', sheetRowIndex = -1 }) {
+function normalizeDeliveryMode(mode, imageOnly = false) {
+  if (mode === 'image_only' || mode === 'clips_only' || mode === 'final_video') return mode;
+  return imageOnly ? 'image_only' : 'final_video';
+}
+
+function createProject({ title, shots, platform = '', platforms = [], withImage = true, imageOnly = false, deliveryMode = '', cnText = '', origScript = '', sourceImages = [], characterProfile = '', qcCriteria = '', lockPlatform = true, strictPlatform = false, sheetUrl = '', sheetRowIndex = -1 }) {
   const id = uid('prj');
   const pool = platform ? [platform] : (platforms && platforms.length ? [platforms[0]] : []);
-  const onlyImg = Boolean(imageOnly);
+  const dMode = normalizeDeliveryMode(deliveryMode, imageOnly);
+  const onlyImg = dMode === 'image_only';
   return {
-    id, title, platform: pool[0] || '', platforms: pool, withImage: onlyImg ? true : withImage, imageOnly: onlyImg, cnText, origScript, sourceImages, characterProfile,
+    id, title, platform: pool[0] || '', platforms: pool, withImage: onlyImg ? true : withImage, imageOnly: onlyImg, deliveryMode: dMode, cnText, origScript, sourceImages, characterProfile,
     qcCriteria: String(qcCriteria || '').trim(),
     sheetUrl, sheetRowIndex,
     lockPlatform: pool.length > 0 ? true : lockPlatform,

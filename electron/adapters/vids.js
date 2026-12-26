@@ -423,9 +423,11 @@ async function configureGenerationSettings(page, aspectRatio = '9:16', durationS
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) pts.push({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
     };
-    // 1. 画幅比例：直式(9:16) vs 橫式(16:9)
+    // 1. 画幅比例：直向/直式(9:16) vs 橫向/橫式(16:9) — 兼容繁简英全部文案
     const radios = Array.from(dlg.querySelectorAll('[role="radio"]'));
-    const ratioRe = portrait ? /直式|竖屏|豎屏|portrait|9:16|vertical/i : /橫式|横式|横屏|landscape|16:9|horizontal/i;
+    const ratioRe = portrait
+      ? /直向|直式|竖向|豎向|纵向|縱向|竖屏|豎屏|portrait|9\s*[:：]\s*16|vertical/i
+      : /橫向|横向|橫式|横式|横屏|橫屏|landscape|16\s*[:：]\s*9|horizontal/i;
     const rBtn = radios.find((b) => ratioRe.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
     if (rBtn && rBtn.getAttribute('aria-checked') !== 'true') addPt(rBtn);
 

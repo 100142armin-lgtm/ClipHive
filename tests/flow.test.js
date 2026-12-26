@@ -39,3 +39,28 @@ test('多 Flow 账号同项目按账号隔离私人专案 URL，杜绝跨账号�
   assert.equal(flow.getFlowProjectUrl(project, k2), '');
   assert.equal(flow.getFlowProjectUrl(project, k1), 'https://flow.google.com/project/aaaa1111-2222-3333');
 });
+
+test('parseFlowProjectSpec 安全解析团队专属专案直链与专案名称（拦截非官方域名）', () => {
+  assert.deepEqual(flow.parseFlowProjectSpec(''), { kind: 'none' });
+  assert.deepEqual(
+    flow.parseFlowProjectSpec('https://flow.google.com/project/0e411a22-3344-5566?tab=1'),
+    { kind: 'url', url: 'https://flow.google.com/project/0e411a22-3344-5566' }
+  );
+  assert.deepEqual(
+    flow.parseFlowProjectSpec('小王-2027天国'),
+    { kind: 'name', name: '小王-2027天国' }
+  );
+  // 非 flow.google.com / labs.google 恶意链接绝不当作 url 跳转
+  const bad = flow.parseFlowProjectSpec('https://evil.example.com/project/0e411a22-3344-5566');
+  assert.equal(bad.kind, 'name');
+});
+
+test('matchFlowModelOption 精准区分 Veo 3.1 - Lite 与 Veo 3.1 - Lite [Lower Priority]', () => {
+  const opts = ['Omni 1.2 Flash', 'Veo 3.1 - Lite', 'Veo 3.1 - Lite [Lower Priority]'];
+  assert.equal(flow.matchFlowModelOption('Omni 1.2 Flash', opts), 0);
+  assert.equal(flow.matchFlowModelOption('Veo 3.1 - Lite', opts), 1);
+  assert.equal(flow.matchFlowModelOption('Veo 3.1 - Lite [Lower Priority]', opts), 2);
+  // 未勾选 Lower Priority 时绝不误选 Lower Priority；指定 Lower Priority 时也不误选普通 Lite
+  assert.equal(flow.matchFlowModelOption('Veo 3.1 - Lite', ['Omni 1.2 Flash', 'Veo 3.1 - Lite [Lower Priority]']), -1);
+  assert.equal(flow.matchFlowModelOption('Veo 3.1 - Lite [Lower Priority]', ['Omni 1.2 Flash', 'Veo 3.1 - Lite']), -1);
+});

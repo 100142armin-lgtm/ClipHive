@@ -3,12 +3,16 @@ const muse = require('./muse');
 const vids = require('./vids');
 const flow = require('./flow');
 const dola = require('./dola');
+const dreamina = require('./dreamina');
+const vidu = require('./vidu');
 
 const READY_MAP = {
   muse,
   vids,
   flow,
   dola,
+  dreamina,
+  vidu,
 };
 
 function makeStub(p) {

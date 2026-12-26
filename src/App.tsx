@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { AppState, Platform, UpdateInfo, UpdateProgress } from './types';
 import Review from './pages/Review';
 import Accounts from './pages/Accounts';
@@ -27,6 +27,7 @@ export default function App() {
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [updToast, setUpdToast] = useState('');
   const [showVpn, setShowVpn] = useState(true);
+  const autoUpdPromptedRef = useRef(false);
 
   const handleQuickCheckUpdate = async () => {
     if (updateInfo?.hasUpdate) {
@@ -69,6 +70,14 @@ export default function App() {
     });
     return () => { offState(); offUpd(); offProg(); };
   }, []);
+
+  useEffect(() => {
+    if (!s || s.settings.agreementVersion !== AGREEMENT_VERSION || showVpn) return;
+    if (updateInfo?.hasUpdate && !autoUpdPromptedRef.current) {
+      autoUpdPromptedRef.current = true;
+      setShowUpdateModal(true);
+    }
+  }, [s, showVpn, updateInfo]);
 
   useEffect(() => {
     if (!s) return;

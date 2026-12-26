@@ -183,6 +183,15 @@ function detectLoggedInScript(platform = '') {
         return { loggedIn: ok, reason: ok ? 'vids_ready' : 'vids_waiting' };
       }
 
+      if (plat === 'dreamina') {
+        if (!/dreamina\\.capcut\\.com$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const hasLoginGate = Array.from(document.querySelectorAll('[class*="login-button-wrapper"], [class*="project-login-prompt"]')).some(vis)
+          || Array.from(document.querySelectorAll('button, a, div[role="button"]')).some((b) => vis(b) && /^(?:sign in|log in|sign up|登录|登入|登入\\s*免費點數|登入開始創作|登录\\/注册)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()));
+        const hasUi = Array.from(document.querySelectorAll('div.tiptap.ProseMirror[contenteditable="true"], textarea, [class*="credit" i], [class*="avatar" i]')).some(vis);
+        const ok = hasUi && !hasLoginGate;
+        return { loggedIn: ok, reason: ok ? 'dreamina_ready' : 'dreamina_waiting' };
+      }
+
       if (plat === 'dola') {
         if (!/(?:dola\\.com|ciciai\\.com)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
         const signInBtn = Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:sign in|log in|登录|登入)$/i.test((b.innerText || '').trim()));
@@ -193,8 +202,10 @@ function detectLoggedInScript(platform = '') {
 
       if (plat === 'vidu') {
         if (!/vidu\\.(?:com|cn)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
-        const signInBtn = Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:sign in|log in|登录|登入|登录\\/注册)$/i.test((b.innerText || '').trim()));
-        const hasUi = Array.from(document.querySelectorAll('textarea, [class*="credit" i], [class*="avatar" i]')).some(vis);
+        const signInBtn = Array.from(document.querySelectorAll('header button, [role="banner"] button, header a, [role="banner"] a, button, a')).some((b) =>
+          vis(b) && /^(?:sign in|log in|登录|登入|登录\\/注册)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim())
+        );
+        const hasUi = Array.from(document.querySelectorAll('main textarea, [data-testid="prompt-text-editor"], button[data-testid="form-submit-button"], [class*="credit" i], [class*="avatar" i]')).some(vis);
         const ok = hasUi && !signInBtn;
         return { loggedIn: ok, reason: ok ? 'vidu_ready' : 'vidu_waiting' };
       }

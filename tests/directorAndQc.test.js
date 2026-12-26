@@ -369,3 +369,88 @@ test('方式 A 以图锁图闭环：镜头1定妆锚点自动继承给后续镜�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('3档交付终点(clips_only 无损归档不拼片 + composeProjectNow 后悔药)与全目录缓存清理(含 exports 可选清空)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliphive-delivery-'));
+  try {
+    const assetsDir = path.join(tmpDir, 'assets');
+    const postDir = path.join(tmpDir, 'postprocess');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.mkdirSync(postDir, { recursive: true });
+    const v1 = path.join(assetsDir, 'clip1.mp4');
+    const v2 = path.join(assetsDir, 'clip2.mp4');
+    const junk = path.join(postDir, 'old_trim.mp4');
+    fs.writeFileSync(v1, Buffer.alloc(4096, 0x11));
+    fs.writeFileSync(v2, Buffer.alloc(4096, 0x22));
+    fs.writeFileSync(junk, Buffer.alloc(8192, 0x33));
+
+    const { makeRealDriver } = require('../electron/drivers');
+    let concatCalled = false;
+    const realDrv = makeRealDriver({ openWindow: async () => { throw new Error('unused'); } });
+    const driver = {
+      ...realDrv,
+      async compose(args) {
+        if (args.project.deliveryMode === 'final_video') {
+          concatCalled = true;
+          const out = path.join(args.dataDir, 'exports', `${args.project.title}_merged.mp4`);
+          fs.mkdirSync(path.dirname(out), { recursive: true });
+          fs.writeFileSync(out, Buffer.alloc(9000, 0x44));
+          return { finalFile: out, exportedDir: null, exportedFiles: [out], deliveryMode: 'final_video', postProcessNotes: [] };
+        }
+        return realDrv.compose(args);
+      },
+    };
+
+    const eng = new Engine({ dataDir: tmpDir, driver });
+    const [prjId] = eng.createProjects([{
+      title: '单镜剪映包测试',
+      platform: 'muse',
+      withImage: false,
+      deliveryMode: 'clips_only',
+      shots: [
+        { voiceover: 'S01', video_prompt: 'v1' },
+        { voiceover: 'S02', video_prompt: 'v2' },
+      ],
+    }], { platform: 'muse', withImage: false, deliveryMode: 'clips_only' });
+
+    const prj = eng.state.projects.find((p) => p.id === prjId);
+    prj.shots[0].status = 'approved';
+    prj.shots[0].versions.push({ v: 1, stage: 'video', file: v1, account: 'a1', platform: 'muse', prompt: 'v1', at: Date.now() });
+    prj.shots[1].status = 'approved';
+    prj.shots[1].versions.push({ v: 1, stage: 'video', file: v2, account: 'a1', platform: 'muse', prompt: 'v2', at: Date.now() });
+
+    // 1. clips_only 走归档：绝不触发拼片，自动无损拷出 S01_镜头1.mp4 与 S02_镜头2.mp4
+    await eng.compose(prj);
+    assert.equal(concatCalled, false);
+    assert.equal(prj.deliveryMode, 'clips_only');
+    assert.ok(prj.exportedDir && fs.existsSync(prj.exportedDir));
+    assert.equal(prj.exportedFiles.length, 2);
+    assert.ok(fs.existsSync(path.join(prj.exportedDir, 'S01_镜头1.mp4')));
+    assert.ok(fs.existsSync(path.join(prj.exportedDir, 'S02_镜头2.mp4')));
+
+    // 2. 缓存统计必须包含 assets + postprocess，同时单独统计 exports
+    const st1 = eng.getCacheStats();
+    assert.ok(st1.cleanableFiles >= 3);
+    assert.equal(st1.exportsFiles, 2);
+
+    // 3. 默认清理缓存只清 assets/postprocess，绝不误删 exports 成片包
+    const c1 = eng.cleanAllUnusedAssets({ includeExports: false });
+    assert.ok(c1.deletedFiles >= 3);
+    assert.equal(fs.existsSync(junk), false);
+    assert.equal(fs.existsSync(path.join(prj.exportedDir, 'S01_镜头1.mp4')), true);
+
+    // 4. 后悔药 composeProjectNow：若重新放入原片可一键补拼为 final_video
+    fs.writeFileSync(v1, Buffer.alloc(4096, 0x11));
+    const up = await eng.composeProjectNow(prjId);
+    assert.equal(up.ok, true);
+    assert.equal(concatCalled, true);
+    assert.equal(prj.deliveryMode, 'final_video');
+
+    // 5. includeExports:true 连同 exports/ 历史成片一并清空
+    const c2 = eng.cleanAllUnusedAssets({ includeExports: true });
+    assert.ok(c2.deletedFiles >= 3);
+    assert.equal(eng.getCacheStats().exportsFiles, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

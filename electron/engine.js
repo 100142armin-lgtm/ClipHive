@@ -102,6 +102,7 @@ class Engine {
       if (!Array.isArray(s.settings.customMotionPresets)) s.settings.customMotionPresets = [];
       if (s.settings.trimBreath === undefined) s.settings.trimBreath = false;
       if (s.settings.subtitleMode === undefined) s.settings.subtitleMode = 'off';
+      if (!['image_only', 'clips_only', 'final_video'].includes(s.settings.deliveryMode)) s.settings.deliveryMode = 'final_video';
       if (s.settings.maxVisualRetries === undefined) s.settings.maxVisualRetries = 2;
       if (s.settings.autoCleanAssets === undefined) s.settings.autoCleanAssets = false;
       if (s.settings.gdrive === undefined) s.settings.gdrive = null;
@@ -138,6 +139,7 @@ class Engine {
           customMotionPresets: [],
           trimBreath: false,
           subtitleMode: 'off',
+          deliveryMode: 'final_video',
           maxVisualRetries: 2,
           autoCleanAssets: false,
           gdrive: null,
@@ -430,7 +432,13 @@ class Engine {
   async compose(prj) {
     const composeStartedAt = Date.now();
     prj.finalFile = 'composing';
-    this.log.add('info', 'compose', prj.imageOnly ? `导出成图：「${prj.title}」已质检通过，正在导出最终高清图片…` : `开始拼片：「${prj.title}」全部分镜都通过了，正在用 FFmpeg 合成最终成片…`);
+    const dMode = prj.deliveryMode || (prj.imageOnly ? 'image_only' : 'final_video');
+    const startMsg = dMode === 'image_only'
+      ? `导出成图：「${prj.title}」已质检通过，正在归档高清图片…`
+      : dMode === 'clips_only'
+        ? `归档单镜：「${prj.title}」全部分镜已通过，正在按序无损归档单镜原片（不拼片）…`
+        : `开始拼片：「${prj.title}」全部分镜都通过了，正在用 FFmpeg 合成最终成片…`;
+    this.log.add('info', 'compose', startMsg);
     try {
       const composed = await this.driver.compose({
         project: prj,
@@ -442,11 +450,16 @@ class Engine {
         prj.finalFile = composed.finalFile || null;
         prj.subtitleFile = composed.subtitleFile || null;
         prj.burnedVideoFile = composed.burnedVideoFile || null;
+        prj.exportedDir = composed.exportedDir || composed.bundledDir || null;
+        prj.exportedFiles = Array.isArray(composed.exportedFiles) ? composed.exportedFiles : (prj.finalFile ? [prj.finalFile] : []);
+        if (composed.deliveryMode) prj.deliveryMode = composed.deliveryMode;
         if (Array.isArray(composed.postProcessNotes) && composed.postProcessNotes.length) {
           this.log.add('info', 'compose', `后处理完成：「${prj.title}」· ${composed.postProcessNotes.join('；')}`);
         }
       } else {
         prj.finalFile = composed;
+        prj.exportedDir = null;
+        prj.exportedFiles = composed ? [composed] : [];
       }
       const composeFinishedAt = Date.now();
       const composeMs = Math.max(0, composeFinishedAt - composeStartedAt);
@@ -457,39 +470,57 @@ class Engine {
       prj.timings.completedAt = composeFinishedAt;
       const startRef = prj.timings.firstStartedAt || prj.createdAt || composeStartedAt;
       prj.timings.totalMs = Math.max(composeMs, composeFinishedAt - startRef);
-      const durInfo = `（${prj.imageOnly ? '导出' : '拼片'} ${fmtDur(composeMs)} · 全程 ${fmtDur(prj.timings.totalMs)}）`;
-      this.log.add('ok', 'compose', (prj.imageOnly ? `成图出炉：「${prj.title}」已导出高清图片` : `成片出炉：「${prj.title}」已合成完整 MP4 视频`) + durInfo, prj.finalFile || '');
-      // 1. 若绑定了本地同步盘目录（如 Google Drive 桌面端），自动复制一份成片（若附带 .srt 字幕或硬烧录字幕版则自动建立同名子文件夹打包）
+      const effMode = prj.deliveryMode || dMode;
+      const durInfo = `（${effMode === 'final_video' ? '拼片' : '归档'} ${fmtDur(composeMs)} · 全程 ${fmtDur(prj.timings.totalMs)}）`;
+      const doneHeadline = effMode === 'image_only'
+        ? `成图出炉：「${prj.title}」已归档 ${(prj.exportedFiles || []).length || 1} 张高清图片`
+        : effMode === 'clips_only'
+          ? `单镜素材包出炉：「${prj.title}」已无损归档 ${(prj.exportedFiles || []).length} 个分镜原片（未拼片，可直接拖入剪映/PR）`
+          : `成片出炉：「${prj.title}」已合成完整 MP4 视频`;
+      this.log.add('ok', 'compose', doneHeadline + durInfo, prj.exportedDir || prj.finalFile || '');
+      // 1. 若绑定了本地同步盘目录（如 Google Drive 桌面端），自动复制一份成片或整套单镜/首帧素材包
       const cloudDir = this.state.settings.cloudFolder;
       if (cloudDir && prj.finalFile && fs.existsSync(prj.finalFile)) {
         try {
+          const allExportFiles = Array.isArray(prj.exportedFiles) && prj.exportedFiles.length > 1
+            ? prj.exportedFiles.filter((f) => f && fs.existsSync(f))
+            : [];
           const extras = [prj.subtitleFile, prj.burnedVideoFile].filter((f) => f && fs.existsSync(f));
+          const needSubFolder = allExportFiles.length > 1 || extras.length > 0;
           const safeTitle = String(prj.title || path.parse(prj.finalFile).name).replace(/[\\/:*?"<>|]/g, '_').replace(/\.+/g, (m) => (m.length > 1 ? '_' : m)).replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 120) || 'output';
           const cloudRoot = path.resolve(cloudDir);
-          const candidateDir = extras.length > 0 ? path.resolve(cloudRoot, safeTitle) : cloudRoot;
-          const targetDir = extras.length > 0 && candidateDir.startsWith(cloudRoot + path.sep) ? candidateDir : cloudRoot;
+          const candidateDir = needSubFolder ? path.resolve(cloudRoot, safeTitle) : cloudRoot;
+          const targetDir = needSubFolder && candidateDir.startsWith(cloudRoot + path.sep) ? candidateDir : cloudRoot;
           fs.mkdirSync(targetDir, { recursive: true });
-          const dest = path.join(targetDir, path.basename(prj.finalFile));
-          fs.copyFileSync(prj.finalFile, dest);
-          prj.cloudFile = dest;
-          for (const extra of extras) {
-            try { fs.copyFileSync(extra, path.join(targetDir, path.basename(extra))); } catch { /* ignore */ }
+          if (allExportFiles.length > 1) {
+            for (const ef of allExportFiles) {
+              try { fs.copyFileSync(ef, path.join(targetDir, path.basename(ef))); } catch { /* ignore */ }
+            }
+            prj.cloudFile = targetDir;
+          } else {
+            const dest = path.join(targetDir, path.basename(prj.finalFile));
+            fs.copyFileSync(prj.finalFile, dest);
+            prj.cloudFile = dest;
+            for (const extra of extras) {
+              try { fs.copyFileSync(extra, path.join(targetDir, path.basename(extra))); } catch { /* ignore */ }
+            }
           }
           this.log.add(
             'ok',
             'cloud',
-            extras.length > 0
-              ? `已把成片「${prj.title}」连同字幕自动归档到本地同名文件夹`
+            needSubFolder
+              ? `已把「${prj.title}」自动归档到本地同名文件夹`
               : `已把成片「${prj.title}」自动备份到本地目录`,
-            extras.length > 0 ? targetDir : dest
+            needSubFolder ? targetDir : prj.cloudFile
           );
         } catch (ce) {
           prj.cloudError = String(ce.message || ce);
           this.log.error('cloud', `成片「${prj.title}」备份到本地目录失败`, prj.cloudError);
         }
       }
-      // 2. 若配置了 Google Drive API 授权文件与云端文件夹 ID，且开启了「自动上传云盘」，才自动将成片直传上云
-      if (this.onFinalVideo && this.state.settings.autoUploadCloud !== false && prj.finalFile && fs.existsSync(prj.finalFile)) {
+      // 2. 若配置了 Google Drive API 授权文件与云端文件夹 ID，且开启了「自动上传云盘」，仅对完整成片或单张成图自动直传上云（多镜素材包留本地供剪映精剪）
+      const canAutoUploadSingle = effMode === 'final_video' || (effMode === 'image_only' && (prj.exportedFiles || []).length <= 1);
+      if (canAutoUploadSingle && this.onFinalVideo && this.state.settings.autoUploadCloud !== false && prj.finalFile && fs.existsSync(prj.finalFile)) {
         try {
           this.log.add('info', 'cloud', `正在把成片「${prj.title}」自动上传到谷歌云盘…`);
           const up = await this.onFinalVideo(prj);
@@ -503,9 +534,9 @@ class Engine {
           this.log.error('cloud', `成片「${prj.title}」自动上传谷歌云盘失败`, prj.cloudError);
         }
       } else if (this.state.settings.autoUploadCloud === false && prj.finalFile && fs.existsSync(prj.finalFile)) {
-        this.log.add('info', 'cloud', `成片「${prj.title}」已仅保存在本地（已关闭自动上传云盘，需要时可在「交付中心」一键补传）`, prj.cloudFile || prj.finalFile);
+        this.log.add('info', 'cloud', `「${prj.title}」已仅保存在本地（已关闭自动上传云盘，需要时可在「交付中心」一键补传）`, prj.exportedDir || prj.cloudFile || prj.finalFile);
       }
-      // 3. 若勾选了「成片后自动清理本地素材」，自动删除该项目的下载原图与分镜中间片段（保留最终成片）
+      // 3. 若勾选了「成片后自动清理本地素材」，自动删除该项目的下载原图与分镜中间片段（绝不删除 exports/ 中的最终成片与归档素材包）
       if (this.state.settings.autoCleanAssets && prj.finalFile && prj.finalFile !== 'composing') {
         const cleaned = this.cleanProjectAssets(prj);
         if (cleaned.deletedFiles > 0) {
@@ -515,13 +546,17 @@ class Engine {
       this.onIncident({
         kind: 'project_done',
         platform: prj.platform,
-        message: `🎉 成片「${prj.title}」已完成合成${prj.cloudLink ? `并已自动上传谷歌云盘（${prj.cloudLink}）` : '（已保存到本地 exports 目录）'}`,
+        message: effMode === 'clips_only'
+          ? `🎞️ 单镜素材包「${prj.title}」已无损归档至本地文件夹（${(prj.exportedFiles || []).length} 个分镜，未拼片）`
+          : effMode === 'image_only'
+            ? `🖼️ 首帧图包「${prj.title}」已归档完成（${(prj.exportedFiles || []).length || 1} 张）`
+            : `🎉 成片「${prj.title}」已完成合成${prj.cloudLink ? `并已自动上传谷歌云盘（${prj.cloudLink}）` : '（已保存到本地 exports 目录）'}`,
       });
     }
     catch (e) {
       prj.finalFile = null;
       prj.composeError = String(e.message || e);
-      this.log.error('compose', `成片「${prj.title}」拼接失败`, prj.composeError);
+      this.log.error('compose', `成片「${prj.title}」处理失败`, prj.composeError);
     }
     this.save();
   }
@@ -584,36 +619,44 @@ class Engine {
     return { deletedFiles: deleted, freedBytes };
   }
 
-  /** 统计本地下载素材（imports/）与分镜中间缓存（media/）的磁盘占用 */
+  /** 统计本地缓存（assets/imports/media/postprocess/updates）与最终成片目录（exports/）的真实磁盘占用 */
   getCacheStats() {
     const keep = this._activeAssetSet();
-    const dirs = [path.join(this.dataDir, 'imports'), path.join(this.dataDir, 'media')];
+    const cacheDirs = ['assets', 'imports', 'media', 'postprocess', 'updates'].map((d) => path.join(this.dataDir, d));
     let totalFiles = 0, totalBytes = 0, cleanableFiles = 0, cleanableBytes = 0;
-    const walk = (d) => {
+    const walk = (d, onFile) => {
       if (!fs.existsSync(d)) return;
       for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
         const full = path.join(d, ent.name);
-        if (ent.isDirectory()) walk(full);
-        else if (ent.isFile()) {
-          const sz = fs.statSync(full).size;
-          totalFiles++; totalBytes += sz;
-          if (!keep.has(path.resolve(full))) { cleanableFiles++; cleanableBytes += sz; }
-        }
+        if (ent.isDirectory()) walk(full, onFile);
+        else if (ent.isFile()) onFile(full, fs.statSync(full).size);
       }
     };
-    for (const d of dirs) walk(d);
+    for (const d of cacheDirs) {
+      walk(d, (full, sz) => {
+        totalFiles++; totalBytes += sz;
+        if (!keep.has(path.resolve(full))) { cleanableFiles++; cleanableBytes += sz; }
+      });
+    }
+    let exportsFiles = 0, exportsBytes = 0;
+    walk(path.join(this.dataDir, 'exports'), (_full, sz) => {
+      exportsFiles++; exportsBytes += sz;
+    });
     return {
       totalFiles,
       totalMB: Number((totalBytes / (1024 * 1024)).toFixed(2)),
       cleanableFiles,
       cleanableMB: Number((cleanableBytes / (1024 * 1024)).toFixed(2)),
+      exportsFiles,
+      exportsMB: Number((exportsBytes / (1024 * 1024)).toFixed(2)),
     };
   }
 
-  /** 一键清理所有非活跃项目的本地下载素材与中间缓存（绝不删除最终成片 exports/） */
-  cleanAllUnusedAssets() {
+  /** 一键清理所有非活跃项目的本地下载素材与中间缓存（includeExports:true 时一并清空 exports/ 历史成片目录） */
+  cleanAllUnusedAssets({ includeExports = false } = {}) {
     const keep = this._activeAssetSet();
-    const dirs = [path.join(this.dataDir, 'imports'), path.join(this.dataDir, 'media')];
+    const dirs = ['assets', 'imports', 'media', 'postprocess', 'updates'].map((d) => path.join(this.dataDir, d));
+    if (includeExports) dirs.push(path.join(this.dataDir, 'exports'));
     let deletedFiles = 0, freedBytes = 0;
     const walkClean = (d, isRoot = false) => {
       if (!fs.existsSync(d)) return;
@@ -635,10 +678,17 @@ class Engine {
     };
     for (const d of dirs) walkClean(d, true);
     for (const p of this.state.projects) {
-      if (p.finalFile && p.finalFile !== 'composing') p.assetsCleaned = true;
+      if (p.finalFile && p.finalFile !== 'composing') {
+        p.assetsCleaned = true;
+        if (includeExports && !fs.existsSync(p.finalFile)) {
+          p.finalFile = null;
+          p.exportedDir = null;
+          p.exportedFiles = [];
+        }
+      }
     }
     this.save();
-    return { ok: true, deletedFiles, freedBytes, freedMB: Number((freedBytes / (1024 * 1024)).toFixed(2)) };
+    return { ok: true, deletedFiles, freedBytes, freedMB: Number((freedBytes / (1024 * 1024)).toFixed(2)), includeExports: !!includeExports };
   }
 
   syncAllToCloud() {
@@ -668,7 +718,7 @@ class Engine {
   }
 
   // ---- 对外操作（IPC / HTTP 共用） ----
-  addAccount({ platform = 'muse', email, password = '', totp = '', proxy = '', note = '', displayName = '', avatar = '' }) {
+  addAccount({ platform = 'muse', email, password = '', totp = '', proxy = '', note = '', displayName = '', avatar = '', flowModel = '', flowProject = '' }) {
     const p = byId(platform);
     if (!p) throw new Error('未知平台：' + platform);
     const acc = {
@@ -681,6 +731,8 @@ class Engine {
       totp: totp || '',
       proxy: proxy || '',
       note: note || '',
+      flowModel: String(flowModel || '').trim().slice(0, 100),
+      flowProject: String(flowProject || '').trim().slice(0, 300),
       enabled: true,
       loggedIn: false,
       credits: p.dailyFree,
@@ -725,6 +777,8 @@ class Engine {
         totp: '',
         proxy: String(raw.proxy || '').trim(),
         note: String(raw.note || '').trim(),
+        flowModel: String(raw.flowModel || '').trim().slice(0, 100),
+        flowProject: String(raw.flowProject || '').trim().slice(0, 300),
         enabled: true,
         loggedIn: false,
         credits: p.dailyFree,
@@ -755,12 +809,18 @@ class Engine {
     ) || null;
   }
 
-  createProjects(list, { platform = '', platforms = [], withImage = true, imageOnly = false, lockPlatform = true, strictPlatform = false } = {}) {
+  createProjects(list, { platform = '', platforms = [], withImage = true, imageOnly = false, deliveryMode = '', lockPlatform = true, strictPlatform = false } = {}) {
     const targetPlatform = platform || (platforms && platforms[0]) || '';
     const globalLock = this.state.settings.lockedPlatform || '';
+    const globalDelivery = this.state.settings.deliveryMode || 'final_video';
     const activeMotion = motionPresets.getPreset(this.state.settings.motionPreset, this.state.settings.customMotionPresets);
     const ids = list.map((it) => {
-      const isImg = it.imageOnly !== undefined ? it.imageOnly : imageOnly;
+      const effMode = (it.deliveryMode && ['image_only', 'clips_only', 'final_video'].includes(it.deliveryMode))
+        ? it.deliveryMode
+        : (deliveryMode && ['image_only', 'clips_only', 'final_video'].includes(deliveryMode))
+          ? deliveryMode
+          : ((it.imageOnly !== undefined ? it.imageOnly : imageOnly) ? 'image_only' : globalDelivery);
+      const isImg = effMode === 'image_only';
       const mergedPrjQc = (!isImg && activeMotion) ? motionPresets.mergeQc(it.qcCriteria || '', activeMotion) : (it.qcCriteria || '');
       const enhancedShots = (!isImg && activeMotion && Array.isArray(it.shots))
         ? it.shots.map((sh) => ({
@@ -776,6 +836,7 @@ class Engine {
         platforms: it.platform ? [it.platform] : (targetPlatform ? [targetPlatform] : platforms),
         withImage: it.withImage !== undefined ? it.withImage : withImage,
         imageOnly: isImg,
+        deliveryMode: effMode,
         cnText: it.cnText || '',
         origScript: it.origScript || '',
         sourceImages: it.sourceImages || [],
@@ -906,7 +967,13 @@ class Engine {
     }
     if (count > 0) {
       prj.imageOnly = false;
+      if (prj.deliveryMode === 'image_only') {
+        const gMode = this.state.settings.deliveryMode || 'final_video';
+        prj.deliveryMode = gMode === 'clips_only' ? 'clips_only' : 'final_video';
+      }
       prj.finalFile = null;
+      prj.exportedDir = null;
+      prj.exportedFiles = [];
       const platName = byId(prj.lockedPlatform || prj.platform || '')?.name || prj.platform || '默认池';
       this.log.add('ok', 'qc', `🚀 首帧定妆墙开闸：「${prj.title}」已锁定 ${count} 张首帧图，正式转入 [${platName}] 池开始生成视频！`);
       if (this.paused) this.setPaused(false, 'launch_videos');
@@ -914,6 +981,18 @@ class Engine {
       return { ok: true, count, platform: prj.lockedPlatform || prj.platform || '' };
     }
     return { ok: false, count: 0, error: '该项目暂无已出图可转视频的镜头' };
+  }
+  /** 交付中心后悔药：把「仅出单镜」项目一键补拼为完整成片 MP4 */
+  async composeProjectNow(projectId) {
+    const prj = this.state.projects.find((p) => p.id === projectId);
+    if (!prj) return { ok: false, error: '项目不存在' };
+    if (prj.finalFile === 'composing') return { ok: false, error: '该项目正在拼片中，请稍候' };
+    const readyClips = (prj.shots || []).filter((sh) => (sh.versions || []).some((v) => v.stage === 'video' && v.file && fs.existsSync(v.file)));
+    if (!readyClips.length) return { ok: false, error: '未找到可用的本地分镜原片（可能已被清理）' };
+    prj.deliveryMode = 'final_video';
+    prj.imageOnly = false;
+    await this.compose(prj);
+    return { ok: !!(prj.finalFile && prj.finalFile !== 'composing'), finalFile: prj.finalFile, error: prj.composeError || '' };
   }
   retryFailed(shotId) {
     const s = S.findShot(this.state, shotId);

@@ -14,6 +14,7 @@ const TEMPLATE_KEYS = [
   'customMotionPresets',
   'trimBreath',
   'subtitleMode',
+  'deliveryMode',
   'aiVisualQc',
   'autoApprove',
   'maxVisualRetries',
@@ -44,6 +45,7 @@ function exportTeamTemplate(settings = {}) {
       : [],
     trimBreath: Boolean(s.trimBreath),
     subtitleMode: ['off', 'srt', 'dual'].includes(s.subtitleMode) ? s.subtitleMode : 'off',
+    deliveryMode: ['image_only', 'clips_only', 'final_video'].includes(s.deliveryMode) ? s.deliveryMode : 'final_video',
     aiVisualQc: s.aiVisualQc !== false,
     autoApprove: Boolean(s.autoApprove),
     maxVisualRetries: Math.max(0, Math.min(5, Number.isFinite(Number(s.maxVisualRetries)) ? Number(s.maxVisualRetries) : 2)),
@@ -78,6 +80,7 @@ function parseTeamTemplate(raw) {
   }
   if (typeof src.trimBreath === 'boolean') patch.trimBreath = src.trimBreath;
   if (['off', 'srt', 'dual'].includes(src.subtitleMode)) patch.subtitleMode = src.subtitleMode;
+  if (['image_only', 'clips_only', 'final_video'].includes(src.deliveryMode)) patch.deliveryMode = src.deliveryMode;
   if (typeof src.aiVisualQc === 'boolean') patch.aiVisualQc = src.aiVisualQc;
   if (typeof src.autoApprove === 'boolean') patch.autoApprove = src.autoApprove;
   if (src.maxVisualRetries !== undefined && Number.isFinite(Number(src.maxVisualRetries))) {

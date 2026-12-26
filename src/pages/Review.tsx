@@ -573,29 +573,128 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
         </div>
       </div>
 
-      <div className="qc-toolbar">
-        <div className="row" style={{ gap: '.55rem', flexWrap: 'wrap' }}>
-          <label className={`toggle-pill ${s.settings.aiVisualQc !== false ? 'on' : ''}`} title="队员交片后后台异步看完整视频，抓倒走/悬空穿帮/变脸/静止假动画，异常绝不放行上云">
+      <div className="qc-toolbar" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '.55rem', padding: '.7rem .85rem' }}>
+        {/* 第 1 排：交付终点与输出方式 */}
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '.6rem', flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: '.55rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            <span className="muted" style={{ fontSize: '.78rem', fontWeight: 700, letterSpacing: '.02em', minWidth: '4.1rem' }}>🎯 交付终点</span>
+            <div
+              className="seg"
+              title="自由选择新项目的交付终点（也可直接口头告诉队长覆盖单项目终点）"
+              style={{ display: 'inline-flex', background: 'var(--bg)', padding: '.16rem', borderRadius: '.65rem', border: '1px solid var(--line)', gap: '.15rem' }}
+            >
+              {([
+                { id: 'image_only', label: '🖼️ 仅出图', tip: '生图过审即归档至文件夹并结束（0视频额度）' },
+                { id: 'clips_only', label: '🎞️ 仅出单镜', tip: '逐镜出视频后不拼片，无损单镜归档供剪映/PR精剪' },
+                { id: 'final_video', label: '🎬 完整成片', tip: '全部分镜通过后自动用 FFmpeg 拼成完整 MP4' },
+              ] as const).map((opt) => {
+                const active = (s.settings.deliveryMode || 'final_video') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.tip}
+                    onClick={() => window.hive.setSettings({ deliveryMode: opt.id })}
+                    style={{
+                      border: 'none',
+                      borderRadius: '.5rem',
+                      padding: '.28rem .65rem',
+                      fontSize: '.8rem',
+                      fontWeight: active ? 700 : 500,
+                      cursor: 'pointer',
+                      background: active ? 'var(--accent)' : 'transparent',
+                      color: active ? '#fff' : 'var(--fg)',
+                      transition: 'all .15s',
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {(s.settings.deliveryMode || 'final_video') === 'final_video' ? (
+              <>
+                <span style={{ width: '1px', height: '1.1rem', background: 'var(--line)' }} />
+                <label className={`toggle-pill ${s.settings.trimBreath ? 'on' : ''}`} style={{ padding: '.24rem .6rem', fontSize: '.8rem' }} title="口播模式推荐：拼片前自动裁掉每段头尾超过 0.3s 的空白气口（故事片/配乐片建议关闭）">
+                  <input
+                    type="checkbox"
+                    checked={!!s.settings.trimBreath}
+                    onChange={(e) => window.hive.setSettings({ trimBreath: e.target.checked })}
+                  />
+                  <span>✂️ 去气口</span>
+                </label>
+                <label className={`toggle-pill ${s.settings.subtitleMode && s.settings.subtitleMode !== 'off' ? 'on' : ''}`} style={{ padding: '.22rem .55rem', fontSize: '.8rem' }} title="成片自动配字幕：复用 Gemini Key 对齐音轨时间轴">
+                  <span>📝 字幕</span>
+                  <select
+                    value={s.settings.subtitleMode || 'off'}
+                    style={{ width: 'auto', padding: '.06rem .28rem', fontSize: '.78rem', border: 'none', background: 'transparent', fontWeight: 700, cursor: 'pointer' }}
+                    onChange={(e) => window.hive.setSettings({ subtitleMode: e.target.value as 'off' | 'srt' | 'dual' })}
+                  >
+                    <option value="off">关</option>
+                    <option value="srt">仅 .srt</option>
+                    <option value="dual">双备份</option>
+                  </select>
+                </label>
+              </>
+            ) : (
+              <span className="muted" style={{ fontSize: '.78rem' }}>
+                {(s.settings.deliveryMode === 'image_only')
+                  ? '→ 过图即按序归档至文件夹（随时可在分镜墙一键转拍视频）'
+                  : '→ 逐镜无损归档不拼片（随时可在交付中心一键补拼成片）'}
+              </span>
+            )}
+          </div>
+
+          <div className="row" style={{ gap: '.45rem', alignItems: 'center' }}>
+            <label className={`toggle-pill ${s.settings.autoUploadCloud !== false ? 'on' : ''}`} style={{ padding: '.24rem .6rem', fontSize: '.8rem' }} title="开启后成片自动上传谷歌云盘；关闭则仅保存在本地目录">
+              <input
+                type="checkbox"
+                checked={s.settings.autoUploadCloud !== false}
+                onChange={(e) => window.hive.setSettings({ autoUploadCloud: e.target.checked })}
+              />
+              <span>{s.settings.autoUploadCloud !== false ? '☁️ 自动上云' : '💾 仅存本地'}</span>
+            </label>
+            {s.projects.length > 0 && (
+              <button
+                className="btn ghost sm"
+                style={{ fontSize: '.78rem', padding: '.28rem .6rem' }}
+                onClick={async () => {
+                  if (confirm(`确认一键清空质检台里的全部 ${s.projects.length} 个项目队列？\n（已合成导出的成片文件不会被删除）`)) {
+                    await window.hive.clearProjects();
+                  }
+                }}
+              >
+                🗑️ 清空队列 ({s.projects.length})
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 第 2 排：AI 质检与放行策略 */}
+        <div className="row" style={{ gap: '.55rem', alignItems: 'center', flexWrap: 'wrap', paddingTop: '.5rem', borderTop: '1px dashed var(--line)' }}>
+          <span className="muted" style={{ fontSize: '.78rem', fontWeight: 700, letterSpacing: '.02em', minWidth: '4.1rem' }}>🧠 质检策略</span>
+          <label className={`toggle-pill ${s.settings.aiVisualQc !== false ? 'on' : ''}`} style={{ padding: '.24rem .6rem', fontSize: '.8rem' }} title="队员交片后后台异步看完整视频，抓倒走/悬空穿帮/变脸/静止假动画，异常绝不放行上云">
             <input
               type="checkbox"
               checked={s.settings.aiVisualQc !== false}
               onChange={(e) => window.hive.setSettings({ aiVisualQc: e.target.checked })}
             />
-            <span>🧠 AI 看片防穿帮</span>
+            <span>AI 看片防穿帮</span>
             {s.settings.llm?.hasKey ? (
-              <span className="tag t-approved" style={{ fontSize: '.72rem' }}>{s.settings.llm.model}</span>
+              <span className="tag t-approved" style={{ fontSize: '.7rem' }}>{s.settings.llm.model}</span>
             ) : (
               <button
                 type="button"
                 className="tag t-review"
-                style={{ cursor: 'pointer', fontSize: '.72rem' }}
+                style={{ cursor: 'pointer', fontSize: '.7rem' }}
                 onClick={(e) => { e.preventDefault(); goSettings && goSettings(); }}
               >
-                ⚠ 去设置配 Key
+                ⚠ 去配 Key
               </button>
             )}
           </label>
-          <label className={`toggle-pill ${s.settings.autoApprove ? 'on' : ''}`} title="开启后：AI 看片通过即自动放行、自动解锁尾帧续写并合成完整成片；关闭则停在质检台等你人工确认">
+          <label className={`toggle-pill ${s.settings.autoApprove ? 'on' : ''}`} style={{ padding: '.24rem .6rem', fontSize: '.8rem' }} title="开启后：AI 看片通过即自动放行并推进下一阶段；关闭则停在质检台等你人工确认">
             <input
               type="checkbox"
               checked={!!s.settings.autoApprove}
@@ -603,11 +702,11 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
             />
             <span>🤖 通过自动放行</span>
           </label>
-          <label className="toggle-pill" title="积分预算安全阀：单镜头被 AI 质检打回时最多自动重拍几次，超限立刻止损留在质检台转人工（设为 0 则绝不自动重拍）">
-            <span>🛡️ 自动返工上限</span>
+          <label className="toggle-pill" style={{ padding: '.22rem .55rem', fontSize: '.8rem' }} title="积分预算安全阀：单镜头被 AI 质检打回时最多自动重拍几次，超限立刻止损转人工">
+            <span>🛡️ 自动返工</span>
             <select
               value={s.settings.maxVisualRetries ?? 2}
-              style={{ width: 'auto', padding: '.1rem .3rem', fontSize: '.78rem', border: 'none', background: 'transparent', fontWeight: 700, cursor: 'pointer' }}
+              style={{ width: 'auto', padding: '.06rem .25rem', fontSize: '.78rem', border: 'none', background: 'transparent', fontWeight: 700, cursor: 'pointer' }}
               onChange={(e) => window.hive.setSettings({ maxVisualRetries: Number(e.target.value) })}
             >
               <option value={0}>0次(仅人工)</option>
@@ -616,48 +715,6 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
               <option value={3}>3次</option>
             </select>
           </label>
-          <label className={`toggle-pill ${s.settings.autoUploadCloud !== false ? 'on' : ''}`} title="开启后：全部分镜合成完整成片时自动上传谷歌云盘；关闭则仅保存在本地文件夹，随时可去交付中心手动上传">
-            <input
-              type="checkbox"
-              checked={s.settings.autoUploadCloud !== false}
-              onChange={(e) => window.hive.setSettings({ autoUploadCloud: e.target.checked })}
-            />
-            <span>{s.settings.autoUploadCloud !== false ? '☁️ 成片自动上云' : '💾 仅存本地（不上云）'}</span>
-          </label>
-          <label className={`toggle-pill ${s.settings.trimBreath ? 'on' : ''}`} title="口播模式推荐：拼片前用内置 FFmpeg 零成本自动裁掉每段头尾超过 0.3s 的空白气口（保留 0.08s 自然呼吸，且带 SHA-256 缓存加速）">
-            <input
-              type="checkbox"
-              checked={!!s.settings.trimBreath}
-              onChange={(e) => window.hive.setSettings({ trimBreath: e.target.checked })}
-            />
-            <span>✂️ 拼片去气口</span>
-          </label>
-          <label className={`toggle-pill ${s.settings.subtitleMode && s.settings.subtitleMode !== 'off' ? 'on' : ''}`} title="口播自动配字幕：复用已配 Gemini Key 用原文定稿台词强制对齐音轨时间轴；选「双备份」会同时保留干净原片、硬烧录字幕版和 .srt 文件">
-            <span>📝 字幕</span>
-            <select
-              value={s.settings.subtitleMode || 'off'}
-              style={{ width: 'auto', padding: '.1rem .35rem', fontSize: '.78rem', border: 'none', background: 'transparent', fontWeight: 700, cursor: 'pointer' }}
-              onChange={(e) => window.hive.setSettings({ subtitleMode: e.target.value as 'off' | 'srt' | 'dual' })}
-            >
-              <option value="off">关闭</option>
-              <option value="srt">仅导出 .srt</option>
-              <option value="dual">双备份(原片+烧录+.srt)</option>
-            </select>
-          </label>
-        </div>
-        <div className="row" style={{ gap: '.45rem' }}>
-          {s.projects.length > 0 && (
-            <button
-              className="btn ghost sm"
-              onClick={async () => {
-                if (confirm(`确认一键清空质检台里的全部 ${s.projects.length} 个项目队列？\n（已合成导出的成片文件不会被删除）`)) {
-                  await window.hive.clearProjects();
-                }
-              }}
-            >
-              🗑️ 一键清空队列（{s.projects.length}）
-            </button>
-          )}
         </div>
       </div>
       {(viewTab === 'wall' || (viewTab === 'all' && wallImageShotsCount > 0)) && (
@@ -697,6 +754,8 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
                             <option value="muse">视频池：Muse AI</option>
                             <option value="flow">视频池：Google Flow</option>
                             <option value="vids">视频池：Google Vids</option>
+                            <option value="dreamina">视频池：Dreamina (即梦国际)</option>
+                            <option value="vidu">视频池：Vidu</option>
                           </select>
                           <button
                             className="btn ok sm"

@@ -402,6 +402,7 @@ export default function Commander({
     if (a.platform === 'muse') return Math.max(0, Math.min(100, a.credits));
     if (a.platform === 'vids') return Math.max(0, Math.min(100, Math.round((a.credits / 500) * 100)));
     if (a.platform === 'flow') return Math.max(0, Math.min(100, Math.round((a.credits / 1000) * 100)));
+    if (a.platform === 'dreamina') return Math.max(0, Math.min(100, Math.round((a.credits / 500) * 100)));
     return Math.max(0, Math.min(100, a.credits * 10));
   };
 
@@ -504,7 +505,9 @@ export default function Commander({
                   { id: 'muse', label: 'Muse' },
                   { id: 'vids', label: 'Vids' },
                   { id: 'flow', label: 'Flow' },
+                  { id: 'dreamina', label: 'Dreamina' },
                   { id: 'dola', label: 'Dola' },
+                  { id: 'vidu', label: 'Vidu' },
                 ].map((opt) => {
                   const on = (s.settings.lockedPlatform || '') === opt.id;
                   return (
@@ -674,7 +677,7 @@ export default function Commander({
                   {(() => {
                     const spd = computePlatformSpeeds(s);
                     if (!spd.platforms.length && !spd.qcCount) return null;
-                    const shortName = (id: string) => id === 'flow' ? 'Flow' : id === 'vids' ? 'Vids' : id === 'muse' ? 'Muse' : id === 'dola' ? 'Dola' : id;
+                    const shortName = (id: string) => id === 'flow' ? 'Flow' : id === 'vids' ? 'Vids' : id === 'muse' ? 'Muse' : id === 'dreamina' ? 'Dreamina' : id === 'dola' ? 'Dola' : id === 'vidu' ? 'Vidu' : id;
                     return (
                       <div
                         style={{

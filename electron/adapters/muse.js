@@ -147,20 +147,27 @@ function parseQuotaText(text, now = Date.now()) {
   return { plan, usedPercent, resetsOn, additional, credits, readAt: now };
 }
 
-function buildMusePrompt(stage, shot) {
+function buildMusePrompt(stage, shot, aspectRatio = '9:16') {
+  const isPortrait = aspectRatio !== '16:9';
+  const ratioRule = isPortrait
+    ? 'Strict 9:16 vertical portrait aspect ratio (tall phone frame, do NOT output horizontal 16:9 landscape).'
+    : 'Strict 16:9 horizontal widescreen aspect ratio.';
   if (stage === 'image') {
+    const base = shot.imagePrompt || shot.videoPrompt || '';
+    const withRatio = /9:16|16:9|vertical|portrait|landscape/i.test(base) ? base : `${base}. ${ratioRule}`;
     return shot.sourceImage
-      ? `Edit the attached image: ${shot.imagePrompt || shot.videoPrompt}`
-      : `Generate an image: ${shot.imagePrompt || shot.videoPrompt}`;
+      ? `Edit the attached image: ${withRatio}`
+      : `Generate an image: ${withRatio}`;
   }
   const p = shot.videoPrompt || shot.imagePrompt || '';
+  const pWithRatio = /9:16|16:9|vertical|portrait|landscape/i.test(p) ? p : `${p}. ${ratioRule}`;
   const hasDual = Boolean(shot.useTailFrame && shot.sourceImage && shot.anchorImage && shot.anchorImage !== shot.sourceImage && fs.existsSync(shot.anchorImage));
   if (hasDual) {
-    return `Animate into a seamless continuation short video. Use the FIRST attached image as the exact starting frame, and strictly preserve the exact same character face, hair, clothing, and identity shown in the SECOND reference anchor image: ${p}`;
+    return `Animate into a seamless continuation short video. Use the FIRST attached image as the exact starting frame, and strictly preserve the exact same character face, hair, clothing, and identity shown in the SECOND reference anchor image: ${pWithRatio}`;
   }
   return shot.sourceImage
-    ? `Animate the attached image into a short video, using it as the first frame: ${p}`
-    : `Generate a short video: ${p}`;
+    ? `Animate the attached image into a short video, using it as the first frame: ${pWithRatio}`
+    : `Generate a short video: ${pWithRatio}`;
 }
 
 async function waitReady(page, timeoutMs = 45000) {
@@ -315,7 +322,7 @@ async function downloadFromPage(page, url, destFile) {
   return destFile;
 }
 
-async function generate({ win, account, stage, shot, dataDir, onStep = () => {}, isCancelled = () => false }) {
+async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:16', onStep = () => {}, isCancelled = () => false }) {
   const page = new MuseWebPage(win.webContents);
   const markStep = (t) => { try { onStep(t); } catch { /* ignore */ } };
 
@@ -379,7 +386,7 @@ async function generate({ win, account, stage, shot, dataDir, onStep = () => {},
   // 2. 写入指令并点击发送
   if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
   markStep('3/5 写入提示词并提交');
-  const promptText = buildMusePrompt(stage, shot);
+  const promptText = buildMusePrompt(stage, shot, aspectRatio);
   const focused = await page.click(SEL.textarea);
   if (!focused) return { ok: false, code: 'ERROR', message: '无法聚焦 Muse 输入框' };
   await page.insertText(promptText);

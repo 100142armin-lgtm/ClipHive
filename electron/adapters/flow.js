@@ -199,13 +199,83 @@ async function handleGoogleAccountChooser(page, email = '', homeUrl = FLOW_HOME)
   return false;
 }
 
-/** 确保进入 Flow 的 /project/<uuid> 创作工作区（按账号隔离每片独立专案，杜绝跨账号串开私人专案导致被踢回选择账号页） */
-async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = null, preferFresh = false, email = '', accountKey = '' } = {}) {
+/** 解析账号配置的 Flow 专属专案（支持直达链接 https://flow.google.com/project/<uuid> 或专案名称关键字） */
+function parseFlowProjectSpec(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { kind: 'none' };
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      if (u.protocol === 'https:' && /^(?:flow\.google\.com|labs\.google)$/i.test(u.hostname) && /\/project\/[0-9a-f-]{8,}/i.test(u.pathname)) {
+        return { kind: 'url', url: `${u.origin}${u.pathname}` };
+      }
+    } catch { /* fallback to name */ }
+  }
+  return { kind: 'name', name: s };
+}
+
+/** 精准匹配 Flow 模型下拉选项（严格区分 "Veo 3.1 - Lite" 与 "Veo 3.1 - Lite [Lower Priority]"） */
+function matchFlowModelOption(target, options) {
+  const norm = (v) => String(v || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const want = norm(target);
+  if (!want || !Array.isArray(options) || !options.length) return -1;
+  const wantLow = /lower\s*priority/i.test(want);
+  const wantCore = want.replace(/\[?lower\s*priority\]?/gi, '').replace(/[^a-z0-9.]+/g, ' ').trim();
+
+  // 1. 完全精确匹配
+  const exactIdx = options.findIndex((o) => norm(o) === want);
+  if (exactIdx >= 0) return exactIdx;
+
+  // 2. 严格区分是否带 Lower Priority 后，再比对核心型号名
+  const scored = [];
+  for (let i = 0; i < options.length; i++) {
+    const o = norm(options[i]);
+    if (!o) continue;
+    const oLow = /lower\s*priority/i.test(o);
+    if (wantLow !== oLow) continue;
+    const oCore = o.replace(/\[?lower\s*priority\]?/gi, '').replace(/[^a-z0-9.]+/g, ' ').trim();
+    if (oCore === wantCore) return i;
+    if (o.includes(want) || (wantCore && oCore.includes(wantCore))) {
+      scored.push({ i, len: o.length });
+    }
+  }
+  if (scored.length) {
+    scored.sort((a, b) => a.len - b.len);
+    return scored[0].i;
+  }
+  return -1;
+}
+
+/** 确保进入 Flow 的 /project/<uuid> 创作工作区（支持团队共用号固定专属专案名/链接，未指定时按账号隔离独立专案） */
+async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = null, preferFresh = false, email = '', accountKey = '', pinnedProject = '' } = {}) {
   const acctKey = accountKey || flowAccountKey(null, email);
-  let savedUrl = getFlowProjectUrl(project, acctKey);
+  const pinSpec = parseFlowProjectSpec(pinnedProject);
+  let savedUrl = pinSpec.kind === 'url'
+    ? pinSpec.url
+    : (pinSpec.kind === 'name' ? '' : getFlowProjectUrl(project, acctKey));
+
   if (savedUrl) {
     if (!page.url().startsWith(savedUrl.split('?')[0])) {
       await page.load(savedUrl, 45000).catch(() => {});
+    }
+  } else if (pinSpec.kind === 'name') {
+    // 团队共用号按固定专案名进入：若当前已在某个 /project/ 页，先核对顶栏专案标题是否已命中，不匹配再回首页精准查找
+    let alreadyInPinned = false;
+    if (/\/project\/[0-9a-f-]{8,}/i.test(page.url())) {
+      alreadyInPinned = await page.eval(`((want) => {
+        const w = String(want || '').trim().toLowerCase();
+        if (!w) return false;
+        const t = (document.title || '').toLowerCase();
+        if (t.includes(w)) return true;
+        const headerEls = Array.from(document.querySelectorAll('header, nav, [class*="header"], [class*="title"], input[aria-label*="專案"], input[aria-label*="项目"], input[aria-label*="project" i]'));
+        return headerEls.some((el) => {
+          const v = ((el.value !== undefined ? el.value : '') + ' ' + (el.innerText || '')).toLowerCase();
+          return v.includes(w);
+        });
+      })(${JSON.stringify(pinSpec.name)})`).catch(() => false);
+    }
+    if (!alreadyInPinned && !/flow\.google\.com\/?(\?.*)?$/i.test(page.url())) {
+      await page.load(FLOW_HOME, 45000).catch(() => {});
     }
   } else if (preferFresh) {
     // 品牌新短片项目：先回到 Flow 首页尝试点「新建專案」，拥有独立干净画布（失败则自动兜底进已有专案）
@@ -218,13 +288,14 @@ async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = nul
   const deadline = Date.now() + timeoutMs;
   let lastClickAt = 0;
   let triedNewCount = 0;
+  let pinScrollTries = 0;
 
   let chooserTries = 0;
   while (Date.now() < deadline) {
     const u = page.url();
     if (/accounts\.google\.com/i.test(u)) {
       // 若是加载 savedUrl 后被踢到 Google 账号页，说明该专案链接无权访问或已失效，立即作废并切回 FLOW_HOME！
-      if (savedUrl) {
+      if (savedUrl && pinSpec.kind !== 'url') {
         clearFlowProjectUrl(project, acctKey);
         savedUrl = '';
       }
@@ -255,13 +326,101 @@ async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = nul
     if (st.login) return 'login';
     if (st.inPrj) {
       await switchToStandardComposer(page);
-      if (project && /\/project\/[0-9a-f-]{8,}/i.test(page.url())) {
+      if (pinSpec.kind === 'none' && project && /\/project\/[0-9a-f-]{8,}/i.test(page.url())) {
         setFlowProjectUrl(project, acctKey, page.url());
       }
       return 'ready';
     }
 
-    if (st.onHome && Date.now() - lastClickAt > 3500) {
+    if (st.onHome && pinSpec.kind === 'name' && Date.now() - lastClickAt > 2200) {
+      // 团队共用号专属专案名称模式：严禁乱点同事的专案，精准按名称查找（自动向下滚最多 6 屏）
+      const found = await page.eval(`((want) => {
+        const w = String(want || '').trim().toLowerCase();
+        const visPtOf = (el) => {
+          if (!el) return null;
+          el.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const r = el.getBoundingClientRect();
+          if (r.width <= 4 || r.height <= 4) return null;
+          const left = Math.max(4, r.left), right = Math.min(window.innerWidth - 4, r.right);
+          const top = Math.max(4, r.top), bottom = Math.min(window.innerHeight - 4, r.bottom);
+          if (right <= left || bottom <= top) return null;
+          return { x: Math.round((left + right) / 2), y: Math.round((top + bottom) / 2) };
+        };
+        // 1. 先检查带 /project/ 的 <a> 卡片及其父容器文本
+        const links = Array.from(document.querySelectorAll(${JSON.stringify(SEL.projectLink)}));
+        for (const a of links) {
+          const card = a.closest('flow-project-card, [class*="project-card"], [class*="project-item"], article, li') || a.parentElement || a;
+          const txt = ((card.innerText || '') + ' ' + (a.getAttribute('aria-label') || '') + ' ' + (a.getAttribute('title') || '')).toLowerCase();
+          if (txt.includes(w)) {
+            const p = visPtOf(a);
+            return { hit: true, href: a.href || '', ...(p || {}) };
+          }
+        }
+        // 2. 再检查任意标题/文本节点并向上找到可点击项目卡片
+        const textNodes = Array.from(document.querySelectorAll('h1, h2, h3, h4, span, div, p, a')).filter((el) => {
+          const t = (el.innerText || '').trim();
+          return t.length > 0 && t.length <= 160 && t.toLowerCase().includes(w);
+        });
+        for (const el of textNodes) {
+          const card = el.closest('a[href*="/project/"], flow-project-card, [class*="project-card"], [class*="project-item"], [role="link"]');
+          if (card) {
+            const a = card.tagName === 'A' ? card : card.querySelector('a[href*="/project/"]');
+            const target = a || card;
+            const p = visPtOf(target);
+            return { hit: true, href: (a && a.href) || '', ...(p || {}) };
+          }
+        }
+        // 3. 若未在「專案 / Projects」标签页，尝试先切到专案页签
+        const tabs = Array.from(document.querySelectorAll('[role="tab"], button'));
+        const prjTab = tabs.find((t) => /^(?:grid_view\\s*)?(?:專案|专案|项目|projects?)$/i.test((t.innerText || '').trim()));
+        if (prjTab && prjTab.getAttribute('aria-selected') !== 'true') {
+          const p = visPtOf(prjTab);
+          if (p) return { hit: false, tab: true, ...p };
+        }
+        // 4. 向下滚动列表查找更多专案
+        const scrollers = [
+          document.querySelector('cdk-virtual-scroll-viewport'),
+          ...Array.from(document.querySelectorAll('main, [class*="projects"], [class*="scroll"]')),
+          document.scrollingElement || document.documentElement,
+        ].filter(Boolean);
+        for (const sc of scrollers) {
+          if (sc.scrollHeight > sc.clientHeight + 40) {
+            const prev = sc.scrollTop;
+            sc.scrollTop = Math.min(sc.scrollHeight, prev + Math.max(420, Math.round(sc.clientHeight * 0.8)));
+            if (sc.scrollTop > prev + 10) return { hit: false, scrolled: true };
+          }
+        }
+        return { hit: false, end: true };
+      })(${JSON.stringify(pinSpec.name)})`).catch(() => ({ hit: false }));
+
+      if (found && found.hit) {
+        lastClickAt = Date.now();
+        if (found.x && found.y) await page.clickAt(found.x, found.y).catch(() => {});
+        await sleep(2200);
+        if (found.href && !/\/project\//i.test(page.url())) {
+          await page.load(found.href, 30000).catch(() => {});
+        }
+        continue;
+      }
+      if (found && found.tab && found.x && found.y) {
+        await page.clickAt(found.x, found.y).catch(() => {});
+        await sleep(1200);
+        continue;
+      }
+      if (found && found.scrolled && pinScrollTries < 6) {
+        pinScrollTries++;
+        await sleep(900);
+        continue;
+      }
+      if (found && found.end && pinScrollTries >= 2) {
+        return 'project_not_found';
+      }
+      pinScrollTries++;
+      await sleep(1200);
+      continue;
+    }
+
+    if (st.onHome && pinSpec.kind === 'none' && Date.now() - lastClickAt > 3500) {
       // 1. 先把「新增專案」或项目卡片即时滚入视口中央（防止在隐藏 1120x800 窗口里 y=778 超出 768px 视口导致 CDP clickAt 被丢弃！）
       await page.eval(`((wantFresh, triedNew) => {
         const findNewEl = () => document.querySelector(${JSON.stringify(SEL.newProjectBtn)})
@@ -554,8 +713,8 @@ async function readQuota(win) {
   }
 }
 
-/** 配置 Flow 生成设置：图片/影片模式、影格(Frames)首帧模式、9:16/16:9 画幅、固定 x 1 省积分 */
-async function configureFlowSettings(page, { stage, hasImage, aspectRatio = '9:16' }) {
+/** 配置 Flow 生成设置：图片/影片模式、影格(Frames)首帧模式、9:16/16:9 画幅、固定模型、4/6/8秒时长、固定 x 1 省积分 */
+async function configureFlowSettings(page, { stage, hasImage, aspectRatio = '9:16', flowModel = '', duration = '' }) {
   const pt = await page.eval(`(() => {
     const b = document.querySelector(${JSON.stringify(SEL.settingsBtn)});
     if (!b) return null;
@@ -591,14 +750,80 @@ async function configureFlowSettings(page, { stage, hasImage, aspectRatio = '9:1
 
   // 1. 切换「影片 / 圖片」（精准匹配 .toggle-text，避免 Material 图标词 videocam/image 干扰）
   await clickRadio(stage === 'image' ? '^(?:圖片|图片|image)$' : '^(?:影片|视频|video)$');
+  await sleep(220);
   // 2. 视频模式下：有首帧图选「影格 / Frames」
   if (stage === 'video' && hasImage) {
     await clickRadio('(?:影格|帧|frames)');
+    await sleep(180);
   }
-  // 3. 画幅比例 9:16 vs 16:9
-  await clickRadio(aspectRatio === '9:16' ? '9:16' : '16:9');
-  // 4. 生成数量强制设为 x 1（修复末尾空格导致匹配失败的 bug，直接省一半点数！）
+  // 3. 视频模式下：若该账号配置了固定模型（如 "Veo 3.1 - Lite [Lower Priority]"），自动展开模型下拉并精准选中
+  const wantModel = String(flowModel || '').trim();
+  if (stage === 'video' && wantModel) {
+    const trig = await page.eval(`(() => {
+      const ov = document.querySelector(${JSON.stringify(SEL.settingsOverlay)}) || document;
+      const cands = Array.from(ov.querySelectorAll('mat-select, [role="combobox"], button[aria-haspopup], button'));
+      const btn = cands.find((el) => {
+        if (el.getAttribute('role') === 'radio') return false;
+        const txt = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        const r = el.getBoundingClientRect();
+        return r.width > 90 && r.height > 20 && /(?:veo|omni|imagen|lower\\s*priority|fast|quality|lite)/i.test(txt);
+      });
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'center' });
+      const r = btn.getBoundingClientRect();
+      return {
+        text: (btn.innerText || '').replace(/\\s+/g, ' ').trim(),
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+      };
+    })()`).catch(() => null);
+
+    if (trig && matchFlowModelOption(wantModel, [trig.text]) < 0) {
+      await page.clickAt(trig.x, trig.y);
+      await sleep(450);
+      const opts = await page.eval(`(() => {
+        const nodes = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane mat-option, .cdk-overlay-pane button')).filter((el) => {
+          const r = el.getBoundingClientRect();
+          const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+          return r.width > 60 && r.height > 18 && /(?:veo|omni|imagen|lower\\s*priority|fast|quality|lite)/i.test(t);
+        });
+        return nodes.map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            text: (el.innerText || '').replace(/\\s+/g, ' ').trim(),
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2),
+          };
+        });
+      })()`).catch(() => []);
+      const idx = matchFlowModelOption(wantModel, opts.map((o) => o.text));
+      if (idx >= 0 && opts[idx]) {
+        await page.clickAt(opts[idx].x, opts[idx].y);
+        await sleep(450);
+      } else {
+        await page.pressEscape().catch(() => {});
+        await sleep(220);
+      }
+    }
+  }
+  // 4. 视频模式下：若分镜指定了时长（4秒/6秒/8秒），顺手匹配面板里的时长选项
+  if (stage === 'video' && duration) {
+    const dm = /(\d+)/.exec(String(duration));
+    if (dm) {
+      const secNum = Number(dm[1]);
+      const targetSec = secNum <= 5 ? 4 : secNum <= 7 ? 6 : 8;
+      await clickRadio(`^${targetSec}\\s*(?:秒|s|sec)?$`);
+    }
+  }
+  // 5. 画幅比例 9:16(直向/纵向/竖屏/Portrait) vs 16:9(橫向/横向/横屏/Landscape) — 兼容繁简英所有 Flow UI 文案
+  const ratioRe = aspectRatio === '9:16'
+    ? '(?:9\\s*[:：]\\s*16|直向|直式|纵向|縱向|竖向|豎向|竖屏|豎屏|portrait|vertical)'
+    : '(?:16\\s*[:：]\\s*9|橫向|横向|橫式|横式|横屏|橫屏|landscape|horizontal)';
+  await clickRadio(ratioRe);
+  // 6. 生成数量强制设为 x 1（修复末尾空格导致匹配失败的 bug，直接省一半点数！）
   await clickRadio('^x\\s*1$');
+  // 7. 再次复核画幅（防止切换模型/x1/影片模式后被 Flow 重置回默认 16:9 横版）
+  await clickRadio(ratioRe);
 
   // 安全关闭设置浮层（用 Escape + backdrop，不点可能位移的旧坐标）
   await page.pressEscape().catch(() => {});
@@ -925,16 +1150,27 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
   };
 
   const acctKey = flowAccountKey(account, account && account.email ? account.email : '');
-  const wantFreshProject = Boolean(project && !getFlowProjectUrl(project, acctKey));
-  markStep(wantFreshProject ? '1/6 创建独立干净专案' : '1/6 进入项目工作区');
-  const st = await ensureInProjectWorkspace(page, 45000, { project, preferFresh: wantFreshProject, email: account && account.email ? account.email : '', accountKey: acctKey });
+  const pinnedProject = String((account && account.flowProject) || '').trim();
+  const pinnedModel = String((account && account.flowModel) || '').trim();
+  const wantFreshProject = Boolean(!pinnedProject && project && !getFlowProjectUrl(project, acctKey));
+  markStep(pinnedProject ? `1/6 进入专属专案` : (wantFreshProject ? '1/6 创建独立干净专案' : '1/6 进入项目工作区'));
+  const st = await ensureInProjectWorkspace(page, 45000, {
+    project,
+    preferFresh: wantFreshProject,
+    email: account && account.email ? account.email : '',
+    accountKey: acctKey,
+    pinnedProject,
+  });
   if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
   if (st === 'login') return { ok: false, code: 'LOGIN_EXPIRED', message: 'Google Flow 登录态已失效，请重新登录' };
+  if (st === 'project_not_found') {
+    return { ok: false, code: 'ERROR', message: `未在 Google Flow 首页找到名为「${pinnedProject}」的专属专案（为防串入同事画布已中止，请核对名称或直接在账号管理中粘贴该专案网页链接）` };
+  }
   if (st !== 'ready') return { ok: false, code: 'ERROR', message: 'Google Flow 创作工作区加载超时（仍停留在首页，未进入 /project/ 工作区）' };
 
-  markStep('2/6 配置影片/画幅/x1');
+  markStep(pinnedModel && stage === 'video' ? `2/6 配置模型(${pinnedModel})/画幅/x1` : '2/6 配置影片/画幅/x1');
   const hasImage = !!(shot.sourceImage && fs.existsSync(shot.sourceImage));
-  await configureFlowSettings(page, { stage, hasImage, aspectRatio });
+  await configureFlowSettings(page, { stage, hasImage, aspectRatio, flowModel: pinnedModel, duration: shot.duration || '' });
   // 清理上一段残留的首/尾帧槽位，避免串图（如上个项目的小羊残留到圣诞老人新片里！）
   await clearExistingFrames(page);
 
@@ -1222,6 +1458,8 @@ module.exports = {
   getFlowProjectUrl,
   setFlowProjectUrl,
   clearFlowProjectUrl,
+  parseFlowProjectSpec,
+  matchFlowModelOption,
   checkSession,
   readQuota,
   generate,

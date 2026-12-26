@@ -6,11 +6,11 @@ const llm = require('./llm');
 const TOOLS = [
   {
     name: 'cliphive_list_quotas',
-    description: '按独立平台池（muse / flow / vids / vidu）查询 ClipHive 各平台可用账号数、剩余免费额度与明细，互不串池。',
+    description: '按独立平台池（muse / flow / vids / dreamina / dola / vidu）查询 ClipHive 各平台可用账号数、剩余免费额度与明细，互不串池。',
     inputSchema: {
       type: 'object',
       properties: {
-        platform: { type: 'string', enum: ['muse', 'flow', 'vids', 'vidu'], description: '可选，只查看某一个独立平台池' },
+        platform: { type: 'string', enum: ['muse', 'flow', 'vids', 'dreamina', 'dola', 'vidu'], description: '可选，只查看某一个独立平台池' },
       },
     },
   },
@@ -28,7 +28,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        platform: { type: 'string', enum: ['muse', 'flow', 'vids', 'vidu'], description: '目标平台池（必填，如 muse / flow / vids / vidu）' },
+        platform: { type: 'string', enum: ['muse', 'flow', 'vids', 'dreamina', 'dola', 'vidu'], description: '目标平台池（必填，如 muse / flow / vids / dreamina / dola / vidu）' },
         url: { type: 'string', description: '可选，不填则自动使用工作台已保存的 Google 表格' },
         count: { type: 'number', description: '从头勾选几条有效任务（默认 2）' },
         rowIndices: { type: 'array', items: { type: 'number' }, description: '可选，指定数据行下标（从 0 开始）' },
@@ -39,11 +39,11 @@ const TOOLS = [
   },
   {
     name: 'cliphive_create_projects',
-    description: '指定一个独立平台池（muse / flow / vids / vidu），批量提交视频生产项目进入该平台专属队列（严格池内多号轮替，绝不跨平台串池）。',
+    description: '指定一个独立平台池（muse / flow / vids / dreamina / dola / vidu），批量提交视频生产项目进入该平台专属队列（严格池内多号轮替，绝不跨平台串池）。',
     inputSchema: {
       type: 'object',
       properties: {
-        platform: { type: 'string', enum: ['muse', 'flow', 'vids', 'vidu'], description: '目标平台池（必填，如 muse / flow / vids / vidu）' },
+        platform: { type: 'string', enum: ['muse', 'flow', 'vids', 'dreamina', 'dola', 'vidu'], description: '目标平台池（必填，如 muse / flow / vids / dreamina / dola / vidu）' },
         projects: {
           type: 'array',
           items: {
