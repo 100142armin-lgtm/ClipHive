@@ -193,10 +193,11 @@ function detectLoggedInScript(platform = '') {
       }
 
       if (plat === 'dola') {
-        if (!/(?:dola\\.com|ciciai\\.com)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
-        const signInBtn = Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:sign in|log in|登录|登入)$/i.test((b.innerText || '').trim()));
-        const hasInput = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some(vis);
-        const ok = hasInput && !signInBtn;
+        if (!/(?:^|\\.)(?:dola\\.com|ciciai\\.com)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const hasLoginWall = Array.from(document.querySelectorAll('div[data-testid="login_content"], button[data-testid="to_login_button"], div[data-testid="not_login_about_us"]')).some(vis)
+          || Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:sign in|log in|登录|登入)$/i.test((b.innerText || '').trim()));
+        const hasInput = Array.from(document.querySelectorAll('div[data-testid="chat_input_input"] div.tiptap.ProseMirror[contenteditable="true"], textarea, [contenteditable="true"]')).some(vis);
+        const ok = hasInput && !hasLoginWall;
         return { loggedIn: ok, reason: ok ? 'dola_ready' : 'dola_waiting' };
       }
 

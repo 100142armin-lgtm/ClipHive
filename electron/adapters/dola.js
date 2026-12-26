@@ -3,10 +3,19 @@
 const fs = require('fs');
 const path = require('path');
 const { MuseWebPage } = require('./museWebPage');
+const { assertSafePublicHttpUrl } = require('../socialExtractor');
 
 const DOLA = {
   origin: 'https://www.dola.com',
   chat: 'https://www.dola.com/chat/',
+};
+
+const SEL = {
+  editor: 'div[data-testid="chat_input_input"] div.tiptap.ProseMirror[contenteditable="true"]',
+  uploadBtn: 'button[data-testid="upload_file_button"]',
+  videoSkillBtn: 'button[data-testid="skill_bar_button_17"]',
+  cookieNoticeBtn: 'button[data-testid="cookie_banner_notice"]',
+  loginMarkers: 'div[data-testid="login_content"], button[data-testid="to_login_button"], div[data-testid="not_login_about_us"]',
 };
 
 const QUOTA_REM_RE = /(?:今日剩余|剩余|还剩)\s*(\d+)\s*个?(?:视频生成)?(?:额度|次数)?|残り\s*(\d+)\s*(?:ポイント|回)|remaining[^\d]{0,16}(\d+)\s*(?:points?|credits?)/i;
@@ -40,19 +49,40 @@ function buildDolaPrompt(shot, aspectRatio = '9:16') {
   return `Generate video (${ratioHint}): ${p}`;
 }
 
+/** 自动关闭 Dola 首次打开时的「下载电脑版」推广弹窗与 Cookie 提示条 */
+async function dismissDolaBanners(page) {
+  await page.eval(`((cookieSel) => {
+    const ck = document.querySelector(cookieSel);
+    if (ck) { try { ck.click(); } catch {} }
+    for (const dlg of Array.from(document.querySelectorAll('[role="dialog"]'))) {
+      if (dlg.querySelector('[data-testid="login_content"]')) continue;
+      const t = (dlg.innerText || '');
+      if (/下载电脑版|download.*desktop/i.test(t)) {
+        const closeBtn = dlg.querySelector('button[aria-label*="close" i], button[aria-label*="关闭"], button[class*="close" i]');
+        if (closeBtn) { try { closeBtn.click(); } catch {} }
+      }
+    }
+  })(${JSON.stringify(SEL.cookieNoticeBtn)})`).catch(() => {});
+}
+
 async function waitReady(page, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const st = await page.eval(`(() => {
-      const input = document.querySelector('textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"]');
-      const body = document.body ? document.body.innerText : '';
-      const loginBtn = Array.from(document.querySelectorAll('button, a')).some((b) => /^(log in|sign in|登录|登入)$/i.test((b.innerText || '').trim()));
-      return {
-        ready: document.readyState === 'complete' && !!input && !loginBtn,
-        login: loginBtn && !input,
-        bodyLen: body.length,
+    await dismissDolaBanners(page);
+    const st = await page.eval(`((edSel, loginSel) => {
+      const vis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 8 && r.height > 8 && getComputedStyle(el).visibility !== 'hidden';
       };
-    })()`).catch(() => ({ ready: false, login: false }));
+      const hasLoginWall = Array.from(document.querySelectorAll(loginSel)).some(vis)
+        || Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:log in|sign in|登录|登入)$/i.test((b.innerText || '').trim()));
+      const input = document.querySelector(edSel) || document.querySelector('textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"]');
+      return {
+        ready: document.readyState === 'complete' && !!input && !hasLoginWall,
+        login: document.readyState === 'complete' && hasLoginWall,
+      };
+    })(${JSON.stringify(SEL.editor)}, ${JSON.stringify(SEL.loginMarkers)})`).catch(() => ({ ready: false, login: false }));
     if (st.ready) return 'ready';
     if (st.login) return 'login';
     await sleep(700);
@@ -70,19 +100,24 @@ async function readQuota(win) {
 }
 
 async function downloadFromPage(page, url, destFile) {
+  const cleanUrl = String(url || '').trim();
+  if (!/^blob:/i.test(cleanUrl)) assertSafePublicHttpUrl(cleanUrl);
   const res = await page.eval(`(async (u) => {
     const c = new AbortController();
     const tm = setTimeout(() => c.abort(), 180000);
     try {
       const r = await fetch(u, { signal: c.signal, credentials: 'include' });
       if (!r.ok) return { ok: false, err: 'HTTP ' + r.status };
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      if (/text\\/|html|json|xml/.test(ct)) return { ok: false, err: 'invalid content-type ' + ct };
       const b = await r.blob();
+      if (b.size > 150 * 1024 * 1024) return { ok: false, err: 'file too large' };
       const a = new Uint8Array(await b.arrayBuffer());
       let s = '';
-      for (let i = 0; i < a.length; i += 65536) s += String.fromCharCode.apply(null, a.subarray(i, i + 65536));
+      for (let i = 0; i < a.length; i += 32768) s += String.fromCharCode.apply(null, a.subarray(i, i + 32768));
       return { ok: true, size: b.size, b64: btoa(s) };
     } catch (e) { return { ok: false, err: String(e) }; } finally { clearTimeout(tm); }
-  })(${JSON.stringify(url)})`, 185000);
+  })(${JSON.stringify(cleanUrl)})`, 185000);
   if (!res || !res.ok || !res.b64) throw new Error((res && res.err) || '下载 Dola 视频失败');
   fs.mkdirSync(path.dirname(destFile), { recursive: true });
   fs.writeFileSync(destFile, Buffer.from(res.b64, 'base64'));
@@ -112,7 +147,22 @@ async function generate({ win, stage, shot, dataDir, aspectRatio = '9:16', onSte
   })()`).catch(() => ({ srcs: [], bodyLen: 0 }));
   const baselineSrcs = baseInfo.srcs || [];
 
-  // 1. 如有首帧参考图，通过 CDP 上传
+  // 0. 视频阶段优先点击底部「视频生成」技能按钮（data-testid="skill_bar_button_17"），直切 Seedance 视频模式
+  if (stage === 'video') {
+    const skillPt = await page.eval(`((sel) => {
+      const b = document.querySelector(sel)
+        || Array.from(document.querySelectorAll('button')).find((x) => /^(?:视频生成|video\\s*generation)$/i.test((x.innerText || '').trim()));
+      if (!b || b.disabled) return null;
+      const r = b.getBoundingClientRect();
+      return r.width > 16 && r.height > 14 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })(${JSON.stringify(SEL.videoSkillBtn)})`).catch(() => null);
+    if (skillPt) {
+      await page.clickAt(skillPt.x, skillPt.y).catch(() => {});
+      await sleep(500);
+    }
+  }
+
+  // 1. 如有首帧参考图，优先通过实测的 button[data-testid="upload_file_button"] + CDP FileChooser 静默上传（零系统弹窗！）
   if (shot.sourceImage && fs.existsSync(shot.sourceImage)) {
     markStep('2/5 上传参考原图');
     const marked = await page.eval(`(() => {
@@ -121,37 +171,48 @@ async function generate({ win, stage, shot, dataDir, aspectRatio = '9:16', onSte
       if (!inp) return false;
       inp.setAttribute('data-cliphive-dola-up', '1');
       return true;
-    })()`);
+    })()`).catch(() => false);
     if (marked) {
       await page.setFiles('[data-cliphive-dola-up="1"]', [shot.sourceImage]);
       await sleep(2500);
+    } else {
+      const upPt = await page.eval(`((sel) => {
+        const b = document.querySelector(sel);
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return r.width > 14 && r.height > 14 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+      })(${JSON.stringify(SEL.uploadBtn)})`).catch(() => null);
+      if (upPt) {
+        const viaChooser = await page.uploadViaFileChooser(() => page.clickAt(upPt.x, upPt.y), [shot.sourceImage], 5000);
+        if (viaChooser) await sleep(2500);
+      }
     }
   }
   if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
 
-  // 2. 聚焦输入框写入视频指令并发送
+  // 2. 聚焦实测 Tiptap ProseMirror 输入框写入视频指令并发送
   markStep('3/5 写入提示词并提交');
   const promptText = buildDolaPrompt(shot, aspectRatio);
-  const focused = await page.eval(`(() => {
-    const el = document.querySelector('textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"]');
+  const focused = await page.eval(`((edSel) => {
+    const el = document.querySelector(edSel) || document.querySelector('textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"]');
     if (!el) return null;
     el.focus();
     const r = el.getBoundingClientRect();
-    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-  })()`);
+    return { x: Math.round(r.x + Math.min(60, r.width / 2)), y: Math.round(r.y + r.height / 2) };
+  })(${JSON.stringify(SEL.editor)})`);
   if (!focused) return { ok: false, code: 'ERROR', message: '未找到 Dola 输入框' };
   await page.clickAt(focused.x, focused.y);
   await page.insertText(promptText);
   await sleep(400);
-  const insertedLen = await page.eval(`((txt) => {
-    const el = document.querySelector('textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"]');
+  const insertedLen = await page.eval(`((edSel, txt) => {
+    const el = document.querySelector(edSel) || document.querySelector('textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"]');
     if (!el) return 0;
     const cur = (el.value !== undefined ? el.value : el.innerText || '').trim();
     if (cur.length > 0) return cur.length;
     el.focus();
     try { document.execCommand('insertText', false, txt); } catch {}
     return (el.value !== undefined ? el.value : el.innerText || '').trim().length;
-  })(${JSON.stringify(promptText)})`).catch(() => 0);
+  })(${JSON.stringify(SEL.editor)}, ${JSON.stringify(promptText)})`).catch(() => 0);
   if (!insertedLen && promptText.trim()) return { ok: false, code: 'ERROR', message: 'Dola 输入框未能写入文本，已中止避免空等' };
 
   const sent = await page.eval(`(() => {
@@ -193,12 +254,14 @@ async function generate({ win, stage, shot, dataDir, aspectRatio = '9:16', onSte
       const fullTxt = document.body ? document.body.innerText : '';
       const loading = !!document.querySelector('[role="progressbar"], [aria-label*="stop" i], [aria-label*="停止"]') || fullTxt.length > origLen + 20;
       return { vids, tail: fullTxt.slice(-1500), loading };
-    })(${JSON.stringify(baselineSrcs)}, ${baseInfo.bodyLen || 0})`).catch(() => ({ vids: [], tail: '', loading: false }));
+    })(${JSON.stringify(baselineSrcs)}, ${Number(baseInfo.bodyLen) || 0})`).catch(() => ({ vids: [], tail: '', loading: false }));
 
     if (snap.loading) sawActivity = true;
     if (snap.vids && snap.vids.length) {
       markStep('5/5 正在下载成片');
-      const outFile = path.join(dataDir, 'assets', `${shot.id}_${stage}_${Date.now()}.mp4`);
+      const safeId = String(shot.id || 'shot').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeStage = String(stage || 'video').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const outFile = path.join(dataDir, 'assets', `${safeId}_${safeStage}_${Date.now()}.mp4`);
       await downloadFromPage(page, snap.vids[snap.vids.length - 1], outFile);
       return { ok: true, file: outFile };
     }
@@ -217,6 +280,7 @@ async function generate({ win, stage, shot, dataDir, aspectRatio = '9:16', onSte
 module.exports = {
   platform: 'dola',
   DOLA,
+  SEL,
   parseDolaQuota,
   buildDolaPrompt,
   readQuota,
