@@ -5,6 +5,7 @@ const { MuseWebPage } = require('./museWebPage');
 const selectorMgr = require('../selectorManager');
 const visionLocator = require('../visionLocator');
 const ffmpegMgr = require('../ffmpegManager');
+const { assertSafePublicHttpUrl } = require('../socialExtractor');
 
 // Google Vids (https://vids.new -> docs.google.com/videos/.../edit) 真实网页适配器
 // 基于实测 Wiz GM3 DOM 选择器：
@@ -122,6 +123,17 @@ async function waitEditorReady(page, timeoutMs = 45000, email = '') {
   return 'timeout';
 }
 
+/** 匹配 Google Vids 画幅选项文案（兼容繁简英与带比例括号，如「直向 (9:16)」「竖屏 9:16」「Portrait」「9:16」） */
+function matchVidsAspectLabel(label, aspectRatio = '9:16') {
+  const s = String(label || '').normalize('NFKC').replace(/[✓✔]/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) return false;
+  const wantPortrait = aspectRatio === '9:16';
+  const portraitRe = /直向|直式|竖向|豎向|纵向|縱向|竖屏|豎屏|portrait|vertical|9\s*[:：]\s*16/i;
+  const landscapeRe = /橫向|横向|橫式|横式|横屏|橫屏|landscape|horizontal|16\s*[:：]\s*9/i;
+  if (wantPortrait) return portraitRe.test(s) && !landscapeRe.test(s);
+  return landscapeRe.test(s) && !portraitRe.test(s);
+}
+
 /** 自动处理 Google Vids 新建文档时弹出的「讓我們開始創作吧」引导弹窗（选画幅并点「製作 AI 影片」或关闭弹窗，避免遮挡右侧 AI 面板） */
 async function dismissWelcomeModal(page, aspectRatio = '9:16') {
   for (let i = 0; i < 4; i++) {
@@ -130,16 +142,26 @@ async function dismissWelcomeModal(page, aspectRatio = '9:16') {
         const r = d.getBoundingClientRect();
         return r.width > 300 && r.height > 200;
       });
-      const dlg = dlgs.find((d) => /開始創作|开始创作|製作\s*AI|制作\s*AI|空白影片|空白视频|start creating|create.*video|blank video/i.test(d.innerText || ''));
+      const dlg = dlgs.find((d) => /開始創作|开始创作|製作\\s*AI|制作\\s*AI|空白影片|空白视频|start creating|create.*video|blank video/i.test(d.innerText || ''));
       if (!dlg) return null;
 
-      // 1. 先选好 直向(9:16) 或 橫向(16:9)
-      const ratioRe = portrait ? /^(?:直向|竖向|豎向|直式|portrait)$/i : /^(?:橫向|横向|橫式|landscape)$/i;
-      const ratioBtn = Array.from(dlg.querySelectorAll('button, [role="button"], [role="radio"], [role="option"]')).find((b) => {
+      // 1. 先选好 直向(9:16) 或 橫向(16:9)（兼容带括号比例或多行文本，如「直向 9:16」「Portrait (9:16)」）
+      const pRe = /直向|直式|竖向|豎向|纵向|縱向|竖屏|豎屏|portrait|vertical|9\\s*[:：]\\s*16/i;
+      const lRe = /橫向|横向|橫式|横式|横屏|橫屏|landscape|horizontal|16\\s*[:：]\\s*9/i;
+      const matchRatio = (txt) => (portrait ? (pRe.test(txt) && !lRe.test(txt)) : (lRe.test(txt) && !pRe.test(txt)));
+      const ratioBtn = Array.from(dlg.querySelectorAll('button, [role="button"], [role="radio"], [role="option"], [role="tab"]')).find((b) => {
         const r = b.getBoundingClientRect();
-        return r.width > 20 && r.height > 16 && ratioRe.test((b.innerText || b.getAttribute('aria-label') || '').replace(/✓/g, '').trim());
+        if (r.width <= 20 || r.height <= 16 || r.width > 320) return false;
+        const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).replace(/[✓✔]/g, '').replace(/\\s+/g, ' ').trim();
+        return txt.length <= 40 && matchRatio(txt);
       });
-      if (ratioBtn && ratioBtn.getAttribute('aria-checked') !== 'true' && ratioBtn.getAttribute('aria-pressed') !== 'true' && !/✓/.test(ratioBtn.innerText || '')) {
+      const isSelected = (el) => Boolean(
+        el.getAttribute('aria-checked') === 'true'
+        || el.getAttribute('aria-pressed') === 'true'
+        || el.getAttribute('aria-selected') === 'true'
+        || /[✓✔]/.test(el.innerText || '')
+      );
+      if (ratioBtn && !isSelected(ratioBtn)) {
         const r = ratioBtn.getBoundingClientRect();
         return { kind: 'ratio', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
       }
@@ -235,8 +257,90 @@ async function checkSession(win) {
   return { loggedIn: st === 'ready' };
 }
 
-/** 查找 Google Vids 右侧 AI 面板的「生成设定」多候选按钮（严格先精准匹配「生成設定」，再试简写「設定」，绝不点偏） */
-async function findSettingsCandidates(page, waitMs = 7000) {
+/** 通过 Google Vids 顶部「檔案 -> 影片大小 / 頁面設定」把画布切换为目标比例（9:16 直向 / 16:9 横向），确保文档画布与 Veo 侧栏同步对齐 */
+async function ensureCanvasAspectRatio(page, aspectRatio = '9:16') {
+  const wantPortrait = aspectRatio === '9:16';
+  try {
+    // 先检查画布自身是否已经处于目标方向，避免重复开关菜单
+    const alreadyOk = await page.eval(`((portrait) => {
+      const stage = document.querySelector('.punch-viewer-svgpage-svgcontainer, .sketchy-page-content, [class*="canvas" i] svg, #workspace svg');
+      if (!stage) return false;
+      const r = stage.getBoundingClientRect();
+      if (r.width < 80 || r.height < 80) return false;
+      return portrait ? (r.height > r.width * 1.15) : (r.width > r.height * 1.15);
+    })(${JSON.stringify(wantPortrait)})`).catch(() => false);
+    if (alreadyOk) return true;
+
+    const filePt = await page.eval(`(() => {
+      const b = document.querySelector(${JSON.stringify(SEL.fileMenu)});
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })()`).catch(() => null);
+    if (!filePt) return false;
+    await page.clickAt(filePt.x, filePt.y);
+    await sleep(450);
+
+    const sizePt = await page.eval(`(() => {
+      const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+      const hit = items.find((e) => {
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && /(?:影片大小|视频大小|影片尺寸|视频尺寸|頁面設定|页面设置|video\\s*size|page\\s*setup|aspect\\s*ratio)/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''));
+      });
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`).catch(() => null);
+    if (!sizePt) {
+      await page.pressEscape().catch(() => {});
+      return false;
+    }
+    await page.clickAt(sizePt.x, sizePt.y);
+    await sleep(600);
+
+    // 可能是二级子菜单（直向 9:16），也可能是弹窗下拉框（頁面設定）
+    const pickOpt = await page.eval(`((portrait) => {
+      const pRe = /直向|直式|竖向|豎向|纵向|縱向|竖屏|豎屏|portrait|vertical|9\\s*[:：]\\s*16/i;
+      const lRe = /橫向|横向|橫式|横式|横屏|橫屏|landscape|horizontal|16\\s*[:：]\\s*9/i;
+      const ok = (t) => (portrait ? (pRe.test(t) && !lRe.test(t)) : (lRe.test(t) && !pRe.test(t)));
+      const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [role="radio"], [role="dialog"] button'));
+      const hit = items.find((e) => {
+        const r = e.getBoundingClientRect();
+        if (r.width <= 12 || r.height <= 12) return false;
+        const txt = ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+        return txt.length <= 50 && ok(txt);
+      });
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })(${JSON.stringify(wantPortrait)})`).catch(() => null);
+    if (pickOpt) {
+      await page.clickAt(pickOpt.x, pickOpt.y);
+      await sleep(500);
+      // 若是弹窗则点「套用 / 应用 / Apply / 確定」
+      const applyPt = await page.eval(`(() => {
+        const dlg = document.querySelector('[role="dialog"]');
+        if (!dlg) return null;
+        const b = Array.from(dlg.querySelectorAll('button')).find((el) => /^(?:套用|应用|確定|确定|apply|ok)$/i.test((el.innerText || '').trim()));
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+      })()`).catch(() => null);
+      if (applyPt) {
+        await page.clickAt(applyPt.x, applyPt.y);
+        await sleep(500);
+      }
+      return true;
+    }
+    await page.pressEscape().catch(() => {});
+  } catch {
+    await page.pressEscape().catch(() => {});
+  }
+  return false;
+}
+
+/** 查找 Google Vids 右侧 AI 面板的「生成设定」多候选按钮（skipDirectQuota=true 时必返回真实设置按钮坐标，绝不被剩余秒数标签短路跳过！） */
+async function findSettingsCandidates(page, waitMs = 7000, { skipDirectQuota = false } = {}) {
   const rules = selectorMgr.getPlatformRules('vids');
   const sideSel = rules.sidePanel || SEL.sidePanel;
   const setSel = rules.settingsBtn || SEL.settingsBtn;
@@ -246,22 +350,24 @@ async function findSettingsCandidates(page, waitMs = 7000) {
   const quotaReSrc = rules.quotaLabelRegex || '(?:還剩|还剩|剩余|剩餘)\\s*\\d+\\s*秒|\\d+\\s*(?:seconds?|secs?|s)\\s*(?:left|remaining)';
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
-    const res = await page.eval(`((sideSel, setSel, quotaSel, strictReSrc, broadReSrc, quotaReSrc) => {
+    const res = await page.eval(`((sideSel, setSel, quotaSel, strictReSrc, broadReSrc, quotaReSrc, skipQuota) => {
       const safeRe = (src, fb) => { try { return new RegExp(src, 'i'); } catch { return new RegExp(fb, 'i'); } };
       const qRe = safeRe(quotaReSrc, '(?:還剩|还剩|剩余|剩餘)\\\\s*\\\\d+\\\\s*秒|\\\\d+\\\\s*(?:seconds?|secs?|s)\\\\s*(?:left|remaining)');
       const sRe = safeRe(strictReSrc, '生成設定|生成设置|generation\\\\s*settings');
       const bRe = safeRe(broadReSrc, '生成設定|生成设置|設定|设置|settings|tune');
-      const qb = document.querySelector(quotaSel);
-      if (qb) {
-        const al = (qb.getAttribute('aria-label') || qb.getAttribute('data-tooltip') || qb.innerText || '').trim();
-        if (qRe.test(al)) return { directLabel: al, pts: [] };
-      }
       const panel = document.querySelector(sideSel) || document.body;
-      const directTip = Array.from(panel.querySelectorAll('[aria-label], [data-tooltip]')).find((n) =>
-        qRe.test((n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('data-tooltip') || ''))
-      );
-      if (directTip) {
-        return { directLabel: (directTip.getAttribute('aria-label') || directTip.getAttribute('data-tooltip') || '').trim(), pts: [] };
+      if (!skipQuota) {
+        const qb = document.querySelector(quotaSel);
+        if (qb) {
+          const al = (qb.getAttribute('aria-label') || qb.getAttribute('data-tooltip') || qb.innerText || '').trim();
+          if (qRe.test(al)) return { directLabel: al, pts: [] };
+        }
+        const directTip = Array.from(panel.querySelectorAll('[aria-label], [data-tooltip]')).find((n) =>
+          qRe.test((n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('data-tooltip') || ''))
+        );
+        if (directTip) {
+          return { directLabel: (directTip.getAttribute('aria-label') || directTip.getAttribute('data-tooltip') || '').trim(), pts: [] };
+        }
       }
       const pts = [];
       const seen = new Set();
@@ -290,17 +396,17 @@ async function findSettingsCandidates(page, waitMs = 7000) {
       }
       if (pts.length) return { directLabel: '', pts };
       return null;
-    })(${JSON.stringify(sideSel)}, ${JSON.stringify(setSel)}, ${JSON.stringify(quotaSel)}, ${JSON.stringify(strictReSrc)}, ${JSON.stringify(broadReSrc)}, ${JSON.stringify(quotaReSrc)})`).catch(() => null);
+    })(${JSON.stringify(sideSel)}, ${JSON.stringify(setSel)}, ${JSON.stringify(quotaSel)}, ${JSON.stringify(strictReSrc)}, ${JSON.stringify(broadReSrc)}, ${JSON.stringify(quotaReSrc)}, ${JSON.stringify(!!skipDirectQuota)})`).catch(() => null);
     if (res) return res;
     await sleep(450);
   }
   return null;
 }
 
-async function findSettingsButton(page, waitMs = 5000) {
-  const res = await findSettingsCandidates(page, waitMs);
+async function findSettingsButton(page, waitMs = 5000, opt = {}) {
+  const res = await findSettingsCandidates(page, waitMs, opt);
   if (!res) return null;
-  if (res.directLabel) return { directLabel: res.directLabel };
+  if (!opt.skipDirectQuota && res.directLabel) return { directLabel: res.directLabel };
   return res.pts && res.pts.length ? res.pts[0] : null;
 }
 
@@ -406,34 +512,73 @@ async function selectModeTab(page, wantAnimate) {
   }
 }
 
-/** 在生成设置中选择画幅比例（9:16 直式 vs 16:9 横式）并确保数量为 ×1（省额度） */
-async function configureGenerationSettings(page, aspectRatio = '9:16', durationSec = 8) {
-  const pt = await findSettingsButton(page, 4000);
-  if (!pt || pt.x === undefined) return;
+/** 在生成设置中选择画幅比例（9:16 直式 vs 16:9 横式）并确保数量为 ×1（省额度）
+ *  已彻底修复原版被剩余秒数标签短路跳过的问题，支持单选按钮、分段切换及二级下拉菜单，并带 AI 视觉兜底 */
+async function configureGenerationSettings(win, page, aspectRatio = '9:16', durationSec = 8) {
+  let pt = await findSettingsButton(page, 5000, { skipDirectQuota: true });
+  if ((!pt || pt.x === undefined) && win) {
+    pt = await visionLocator.locateButtonInWindow(
+      win,
+      'The Generation Settings (生成設定 / sliders / tune) icon button inside the right-hand Google Vids AI Video sidebar'
+    ).catch(() => null);
+  }
+  if (!pt || pt.x === undefined) return false;
   await page.clickAt(pt.x, pt.y);
-  await sleep(500);
+  await sleep(650);
 
   const wantPortrait = aspectRatio === '9:16';
-  const clicks = await page.eval(`((portrait, dur) => {
-    const dlg = document.querySelector(${JSON.stringify(SEL.settingsDialog)}) || document.querySelector('[role="dialog"]');
-    if (!dlg) return [];
-    const pts = [];
+  const inspect = await page.eval(`((portrait, dur) => {
+    const dlgs = [
+      document.querySelector(${JSON.stringify(SEL.settingsDialog)}),
+      ...Array.from(document.querySelectorAll('[role="dialog"], [role="menu"], [role="listbox"]')),
+    ].filter((d) => d && d.getBoundingClientRect().width > 80);
+    const dlg = dlgs[0] || document.querySelector(${JSON.stringify(SEL.sidePanel)});
+    if (!dlg) return { clicks: [], dropdownPt: null, matchedRatio: false };
+    const clicks = [];
     const addPt = (el) => {
       if (!el) return;
       const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) pts.push({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+      if (r.width > 0 && r.height > 0) clicks.push({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
     };
-    // 1. 画幅比例：直向/直式(9:16) vs 橫向/橫式(16:9) — 兼容繁简英全部文案
-    const radios = Array.from(dlg.querySelectorAll('[role="radio"]'));
-    const ratioRe = portrait
-      ? /直向|直式|竖向|豎向|纵向|縱向|竖屏|豎屏|portrait|9\s*[:：]\s*16|vertical/i
-      : /橫向|横向|橫式|横式|横屏|橫屏|landscape|16\s*[:：]\s*9|horizontal/i;
-    const rBtn = radios.find((b) => ratioRe.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
-    if (rBtn && rBtn.getAttribute('aria-checked') !== 'true') addPt(rBtn);
+    const isChecked = (el) => Boolean(
+      el.getAttribute('aria-checked') === 'true'
+      || el.getAttribute('aria-pressed') === 'true'
+      || el.getAttribute('aria-selected') === 'true'
+    );
+    const pRe = /直向|直式|竖向|豎向|纵向|縱向|竖屏|豎屏|portrait|vertical|9\\s*[:：]\\s*16/i;
+    const lRe = /橫向|横向|橫式|横式|横屏|橫屏|landscape|horizontal|16\\s*[:：]\\s*9/i;
+    const matchWant = (t) => (portrait ? (pRe.test(t) && !lRe.test(t)) : (lRe.test(t) && !pRe.test(t)));
+
+    // 1. 直接匹配弹窗内的画幅单选/按钮/菜单项
+    const controls = Array.from(dlg.querySelectorAll('[role="radio"], [role="menuitemradio"], [role="option"], [role="tab"], button, [role="button"]'));
+    const rBtn = controls.find((b) => {
+      const r = b.getBoundingClientRect();
+      if (r.width <= 16 || r.height <= 14 || r.width > 320) return false;
+      const lb = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).replace(/[✓✔]/g, '').replace(/\\s+/g, ' ').trim();
+      return lb.length <= 40 && matchWant(lb);
+    });
+    let matchedRatio = false;
+    let dropdownPt = null;
+    if (rBtn) {
+      matchedRatio = true;
+      if (!isChecked(rBtn)) addPt(rBtn);
+    } else {
+      // 1b. 若是下拉选择器（当前显示「橫向 / 16:9 / 長寬比 / Aspect ratio」），先点开下拉菜单
+      const combo = Array.from(dlg.querySelectorAll('[role="combobox"], [aria-haspopup="listbox"], [aria-haspopup="menu"], select, button')).find((b) => {
+        const r = b.getBoundingClientRect();
+        if (r.width <= 20 || r.height <= 16) return false;
+        const lb = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).replace(/\\s+/g, ' ').trim();
+        return /長寬比|长宽比|寬高比|宽高比|顯示比例|显示比例|aspect\\s*ratio|16\\s*[:：]\\s*9|9\\s*[:：]\\s*16|橫向|横向|landscape/i.test(lb);
+      });
+      if (combo) {
+        const r = combo.getBoundingClientRect();
+        dropdownPt = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+    }
 
     // 2. 变化版本数量固定 ×1，绝不浪费免费秒数
-    const x1 = radios.find((b) => /^1\s*個|1\s*个|\b1\s*variation|×1|\bx1\b/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
-    if (x1 && x1.getAttribute('aria-checked') !== 'true') addPt(x1);
+    const x1 = controls.find((b) => /^(?:1\\s*個|1\\s*个|1\\s*variation|×1|x1|1)$/i.test(((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).replace(/\\s+/g, ' ').trim()));
+    if (x1 && !isChecked(x1)) addPt(x1);
 
     // 3. 时长滑块（3~15 秒）
     const slider = dlg.querySelector('input[type="range"], [role="slider"]');
@@ -444,15 +589,44 @@ async function configureGenerationSettings(page, aspectRatio = '9:16', durationS
       slider.dispatchEvent(new Event('input', { bubbles: true }));
       slider.dispatchEvent(new Event('change', { bubbles: true }));
     }
-    return pts;
-  })(${JSON.stringify(wantPortrait)}, ${JSON.stringify(durationSec)})`).catch(() => []);
+    return { clicks, dropdownPt, matchedRatio };
+  })(${JSON.stringify(wantPortrait)}, ${JSON.stringify(durationSec)})`).catch(() => ({ clicks: [], dropdownPt: null, matchedRatio: false }));
 
-  for (const c of clicks) {
+  for (const c of (inspect.clicks || [])) {
     await page.clickAt(c.x, c.y);
-    await sleep(250);
+    await sleep(300);
   }
+
+  // 若画幅藏在二级下拉菜单中，点开后选择目标比例
+  let switchedRatio = Boolean(inspect.matchedRatio);
+  if (!switchedRatio && inspect.dropdownPt) {
+    await page.clickAt(inspect.dropdownPt.x, inspect.dropdownPt.y);
+    await sleep(450);
+    const optPt = await page.eval(`((portrait) => {
+      const pRe = /直向|直式|竖向|豎向|纵向|縱向|竖屏|豎屏|portrait|vertical|9\\s*[:：]\\s*16/i;
+      const lRe = /橫向|横向|橫式|横式|横屏|橫屏|landscape|horizontal|16\\s*[:：]\\s*9/i;
+      const ok = (t) => (portrait ? (pRe.test(t) && !lRe.test(t)) : (lRe.test(t) && !pRe.test(t)));
+      const items = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"], li'));
+      const hit = items.find((e) => {
+        const r = e.getBoundingClientRect();
+        if (r.width <= 12 || r.height <= 12) return false;
+        const txt = ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+        return txt.length <= 50 && ok(txt);
+      });
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })(${JSON.stringify(wantPortrait)})`).catch(() => null);
+    if (optPt) {
+      await page.clickAt(optPt.x, optPt.y);
+      await sleep(300);
+      switchedRatio = true;
+    }
+  }
+
   await page.pressEscape().catch(() => {});
   await sleep(300);
+  return switchedRatio;
 }
 
 /** 检测文件头部真实魔数是否为 Google Vids 稳定支持的标准 JPEG / PNG（拦截伪装成 .png/.jpg 的 WebP 字节流） */
@@ -611,20 +785,27 @@ async function uploadReferenceImage(page, imagePath) {
   return true;
 }
 
-/** 方式 A：直接从侧边栏新生成的 <video> 节点拉取字节落盘 */
+/** 方式 A：直接从侧边栏新生成的 <video> 节点拉取字节落盘（含公网 SSRF 校验、非媒体拦截与 150MB 上限） */
 async function tryDirectVideoFetch(page, src, destFile) {
+  const cleanUrl = String(src || '').trim();
+  if (!cleanUrl) return null;
+  if (!/^blob:/i.test(cleanUrl)) {
+    try { assertSafePublicHttpUrl(cleanUrl); } catch { return null; }
+  }
   const res = await page.eval(`(async (u) => {
     try {
       const r = await fetch(u, { credentials: 'include' });
       if (!r.ok) return { ok: false, err: 'HTTP ' + r.status };
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      if (/text\\/|html|json|xml/.test(ct)) return { ok: false, err: 'invalid content-type ' + ct };
       const b = await r.blob();
-      if (b.size < 10000) return { ok: false, err: 'too small' };
+      if (b.size < 10000 || b.size > 150 * 1024 * 1024) return { ok: false, err: 'size out of bounds' };
       const a = new Uint8Array(await b.arrayBuffer());
       let s = '';
       for (let i = 0; i < a.length; i += 65536) s += String.fromCharCode.apply(null, a.subarray(i, i + 65536));
       return { ok: true, size: b.size, b64: btoa(s) };
     } catch (e) { return { ok: false, err: String(e) }; }
-  })(${JSON.stringify(src)})`, 120000).catch(() => ({ ok: false }));
+  })(${JSON.stringify(cleanUrl)})`, 120000).catch(() => ({ ok: false }));
   if (res && res.ok && res.b64) {
     fs.mkdirSync(path.dirname(destFile), { recursive: true });
     fs.writeFileSync(destFile, Buffer.from(res.b64, 'base64'));
@@ -730,7 +911,7 @@ async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:1
   // 每次新建一个干净的空白影片项目，方便直接插入并导出单段 MP4
   await page.load(VIDS_NEW, 45000);
   if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
-  const st = await waitEditorReady(page, 45000);
+  const st = await waitEditorReady(page, 45000, account && account.email ? account.email : '');
   if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
   if (st === 'login') return { ok: false, code: 'LOGIN_EXPIRED', message: 'Google Vids 登录态失效，请重新登录' };
   if (st !== 'ready') return { ok: false, code: 'ERROR', message: 'Google Vids 编辑器加载超时' };
@@ -739,13 +920,15 @@ async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:1
   const opened = await ensureAiSidebarOpen(page, aspectRatio);
   if (!opened) return { ok: false, code: 'ERROR', message: '无法打开 Google Vids 右侧 AI 短片面板' };
 
+  // 双保险切画幅：① 先通过「檔案 -> 影片大小」把 Vids 画布设为目标比例（9:16/16:9）；② 再打开 AI 侧栏「生成設定」精准点选比例与 ×1
+  await ensureCanvasAspectRatio(page, aspectRatio).catch(() => {});
   await hideInspirationGallery(page);
 
   const hasImage = !!(shot.sourceImage && fs.existsSync(shot.sourceImage));
   await selectModeTab(page, hasImage);
 
   const durNum = parseInt(String(shot.duration || '8'), 10) || 8;
-  await configureGenerationSettings(page, aspectRatio, durNum);
+  await configureGenerationSettings(win, page, aspectRatio, durNum);
 
   if (hasImage) {
     markStep('3/6 上传首帧原图');
@@ -867,7 +1050,8 @@ async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:1
 
     if (snap.newVid && snap.newVid.src) {
       markStep('6/6 正在下载成片');
-      const outFile = path.join(dataDir, 'assets', `${shot.id}_video_${Date.now()}.mp4`);
+      const safeId = String(shot.id || 'shot').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const outFile = path.join(dataDir, 'assets', `${safeId}_video_${Date.now()}.mp4`);
       // 优先直接拉取新生成视频流，秒速保存
       const direct = await tryDirectVideoFetch(page, snap.newVid.src, outFile);
       if (direct) return { ok: true, file: direct };
@@ -907,6 +1091,7 @@ module.exports = {
   platform: 'vids',
   SEL,
   parseVidsQuotaLabel,
+  matchVidsAspectLabel,
   isStandardJpegOrPng,
   normalizeVidsImage,
   checkSession,

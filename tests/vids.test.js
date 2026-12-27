@@ -41,3 +41,14 @@ test('isStandardJpegOrPng：识别真实 JPEG/PNG 魔数，精准拦截伪装后
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('matchVidsAspectLabel：精准识别 Google Vids 繁简英 9:16 竖屏与 16:9 横屏选项', () => {
+  assert.equal(vids.matchVidsAspectLabel('直向 (9:16)', '9:16'), true);
+  assert.equal(vids.matchVidsAspectLabel('✓ 直向\n9:16', '9:16'), true);
+  assert.equal(vids.matchVidsAspectLabel('Portrait (9:16)', '9:16'), true);
+  assert.equal(vids.matchVidsAspectLabel('竖屏', '9:16'), true);
+  assert.equal(vids.matchVidsAspectLabel('橫向 (16:9)', '9:16'), false);
+  assert.equal(vids.matchVidsAspectLabel('橫向 (16:9)', '16:9'), true);
+  assert.equal(vids.matchVidsAspectLabel('Landscape 16:9', '16:9'), true);
+  assert.equal(vids.matchVidsAspectLabel('直向 (9:16)', '16:9'), false);
+});
