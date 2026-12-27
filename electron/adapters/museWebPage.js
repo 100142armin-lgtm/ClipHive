@@ -1,6 +1,9 @@
 // 基于 Electron webContents.debugger (CDP) 的页面控制器
 // 即使在后台隐藏窗口中，也能可靠地上传文件、真实点击按钮和输入文本
 const { installVisibilityGuard } = require('../visibilityGuard');
+const { humanDelayMs, CHALLENGE_PROBE_SCRIPT } = require('../antiRisk');
+
+const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class MuseWebPage {
   constructor(wc) {
@@ -50,10 +53,20 @@ class MuseWebPage {
     ]).finally(() => { if (t) clearTimeout(t); });
   }
 
+  /** 拟人点击：先滑近目标区域并带 ±2px 自然微差，再以 35~95ms 真实按下时长点击，全 8 平台统一生效 */
   async clickAt(x, y) {
-    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-    await this.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    const jx = Math.round(x + (Math.random() * 4 - 2));
+    const jy = Math.round(y + (Math.random() * 4 - 2));
+    const midX = Math.max(2, Math.round(jx + (Math.random() * 18 - 9)));
+    const midY = Math.max(2, Math.round(jy + (Math.random() * 14 - 7)));
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: midX, y: midY });
+    await waitMs(humanDelayMs(25, 65));
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: jx, y: jy });
+    await waitMs(humanDelayMs(20, 55));
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: jx, y: jy, button: 'left', clickCount: 1 });
+    await waitMs(humanDelayMs(35, 95));
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: jx, y: jy, button: 'left', clickCount: 1 });
+    await waitMs(humanDelayMs(90, 200));
   }
 
   async click(selector) {
@@ -115,8 +128,33 @@ class MuseWebPage {
     });
   }
 
+  /** 拟人分段文本输入：长提示词按自然小段注入（带微停顿，避免 0ms 瞬时整段倾倒触发机器特征检测），全 8 平台统一生效 */
   async insertText(text) {
-    await this.cdp('Input.insertText', { text });
+    const str = String(text || '');
+    await waitMs(humanDelayMs(110, 230));
+    if (str.length <= 120) {
+      await this.cdp('Input.insertText', { text: str });
+    } else {
+      let i = 0;
+      while (i < str.length) {
+        const chunkLen = humanDelayMs(55, 110);
+        const chunk = str.slice(i, i + chunkLen);
+        await this.cdp('Input.insertText', { text: chunk });
+        i += chunkLen;
+        if (i < str.length) await waitMs(humanDelayMs(18, 45));
+      }
+    }
+    await waitMs(humanDelayMs(130, 260));
+  }
+
+  /** 全平台统一只读人机验证探测（绝不尝试绕过或点击验证码，检出即停手护号） */
+  async detectChallenge() {
+    try {
+      const r = await this.eval(CHALLENGE_PROBE_SCRIPT, 6000);
+      return Boolean(r && r.detected) ? r : { detected: false, kind: '' };
+    } catch {
+      return { detected: false, kind: '' };
+    }
   }
 
   async pressEscape() {

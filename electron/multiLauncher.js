@@ -8,9 +8,11 @@ const { spawn } = require('child_process');
 
 const PRESETS = [
   { id: 'muse', name: 'Muse AI 注册/登录', url: 'https://muse.ai/' },
-  { id: 'google_signup', name: 'Google 新号注册（Flow/Vids 通用）', url: 'https://accounts.google.com/signup' },
+  { id: 'google_signup', name: 'Google 新号注册（Flow/Vids/Gemini 三合一通用）', url: 'https://accounts.google.com/signup' },
   { id: 'flow', name: 'Google Flow', url: 'https://flow.google.com/' },
   { id: 'vids', name: 'Google Vids', url: 'https://vids.new' },
+  { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/app' },
+  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
   { id: 'dreamina', name: 'Dreamina (即梦国际) 注册/登录', url: 'https://dreamina.capcut.com/ai-tool/home' },
   { id: 'dola', name: 'Dola (Seedance) 注册/登录', url: 'https://www.dola.com/chat/' },
   { id: 'vidu', name: 'Vidu 注册/登录', url: 'https://www.vidu.com/' },

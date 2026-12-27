@@ -105,6 +105,7 @@ class Engine {
       if (!['image_only', 'clips_only', 'final_video'].includes(s.settings.deliveryMode)) s.settings.deliveryMode = 'final_video';
       if (s.settings.maxVisualRetries === undefined) s.settings.maxVisualRetries = 2;
       if (s.settings.autoCleanAssets === undefined) s.settings.autoCleanAssets = false;
+      if (s.settings.sameIpStagger === undefined) s.settings.sameIpStagger = true;
       if (s.settings.gdrive === undefined) s.settings.gdrive = null;
       if (!s.metrics || typeof s.metrics !== 'object') s.metrics = {};
       return s;
@@ -142,6 +143,7 @@ class Engine {
           deliveryMode: 'final_video',
           maxVisualRetries: 2,
           autoCleanAssets: false,
+          sameIpStagger: true,
           gdrive: null,
           apiToken: require('crypto').randomBytes(16).toString('hex'),
           pairCode: genPair(),
@@ -193,8 +195,14 @@ class Engine {
   refreshDaily() {
     const day = new Date().toDateString();
     for (const a of this.state.accounts) {
-      if (['muse', 'vids', 'flow'].includes(a.platform) && a.quota && a.quota.readAt) continue; // 以实测额度为准
-      if (a.refreshDay !== day) { const p = byId(a.platform); a.credits = p ? p.dailyFree : 0; a.refreshDay = day; }
+      if (['muse', 'vids', 'flow', 'dreamina', 'vidu'].includes(a.platform) && a.quota && a.quota.readAt) continue; // 以实测额度为准
+      if (a.refreshDay !== day) {
+        const p = byId(a.platform);
+        const def = p ? p.dailyFree : 0;
+        // 日滚动池（Gemini / ChatGPT / Dola）新的一天仅补充低于每日基础额度的免费号，绝不把付费 Pro/Plus 高额度覆盖回降
+        if (a.credits < def) a.credits = def;
+        a.refreshDay = day;
+      }
     }
   }
 
@@ -247,7 +255,7 @@ class Engine {
     }
     for (const [pool, qCount] of Object.entries(blockedByPool)) {
       const pMeta = byId(pool);
-      const cost = pMeta ? pMeta.videoCost : 1;
+      const cost = pMeta ? (pMeta.supportsVideo === false ? (pMeta.imageCost || 1) : (pMeta.videoCost || 1)) : 1;
       const poolAccs = this.state.accounts.filter((a) => a.platform === pool);
       const anyBusy = poolAccs.some((a) => a.busy);
       const anyReady = poolAccs.some((a) => S.qcAccount(a, cost).ok);
@@ -260,7 +268,8 @@ class Engine {
           if (isGlobalStrict) {
             hint = `🔒 老板已开启平台硬锁（仅限 ${pMeta?.name || pool}），严禁私自转池给其他平台！请直接汇报老板等待冷却恢复或补充该平台账号。`;
           } else {
-            const healthyOthers = this.quotas().filter((q) => q.platform !== pool && q.adapterReady && q.usable > 0 && q.credits > 0);
+            const needVideo = !pMeta || pMeta.supportsVideo !== false;
+            const healthyOthers = this.quotas().filter((q) => q.platform !== pool && q.adapterReady && q.usable > 0 && q.credits > 0 && (!needVideo || q.supportsVideo !== false));
             const relayNote = mixedOnlyByPool[pool] ? '（已拍前段的镜头会自动携带尾帧与人物基准图接力）' : '';
             hint = healthyOthers.length
               ? `当前池已彻底无可用额度号可接力${relayNote}，可用备用池：${healthyOthers.map((q) => `${q.name}(${q.platform}, 剩${q.credits}${q.quotaUnit})`).join('、')}，建议队长用 reassign_pool 将剩余任务转池继续完成！`
@@ -718,7 +727,7 @@ class Engine {
   }
 
   // ---- 对外操作（IPC / HTTP 共用） ----
-  addAccount({ platform = 'muse', email, password = '', totp = '', proxy = '', note = '', displayName = '', avatar = '', flowModel = '', flowProject = '' }) {
+  addAccount({ platform = 'muse', email, password = '', totp = '', proxy = '', note = '', displayName = '', avatar = '', flowModel = '', flowProject = '', geminiAllowVideo = false }) {
     const p = byId(platform);
     if (!p) throw new Error('未知平台：' + platform);
     const acc = {
@@ -733,6 +742,7 @@ class Engine {
       note: note || '',
       flowModel: String(flowModel || '').trim().slice(0, 100),
       flowProject: String(flowProject || '').trim().slice(0, 300),
+      geminiAllowVideo: Boolean(geminiAllowVideo),
       enabled: true,
       loggedIn: false,
       credits: p.dailyFree,
@@ -779,6 +789,7 @@ class Engine {
         note: String(raw.note || '').trim(),
         flowModel: String(raw.flowModel || '').trim().slice(0, 100),
         flowProject: String(raw.flowProject || '').trim().slice(0, 300),
+        geminiAllowVideo: Boolean(raw.geminiAllowVideo),
         enabled: true,
         loggedIn: false,
         credits: p.dailyFree,
@@ -946,6 +957,23 @@ class Engine {
       prj.lockedPlatform = wantPlat;
       prj.platforms = [wantPlat];
       prj.strictPlatform = false;
+    } else {
+      // 若项目原本在纯生图池（ChatGPT 或未开视频开关的 Gemini），开闸转拍视频时自动接力给当前最健康的视频池
+      const curId = prj.lockedPlatform || prj.platform || '';
+      const curMeta = byId(curId);
+      const curCanVideo = curMeta && (curMeta.supportsVideo !== false || (curMeta.id === 'gemini' && this.state.accounts.some((a) => a.platform === 'gemini' && a.enabled && a.loggedIn && a.geminiAllowVideo)));
+      if (!curCanVideo) {
+        const bestVid = this.quotas()
+          .filter((q) => q.adapterReady && q.supportsVideo !== false && q.usable > 0 && q.credits > 0 && (!globalLock || q.platform === globalLock))
+          .sort((a, b) => b.credits - a.credits)[0];
+        if (!bestVid) {
+          return { ok: false, count: 0, error: '当前项目所在池为纯生图池，请先在右侧下拉框选择目标视频池（如 Flow / Muse / Vids / Dreamina / Dola / Vidu），或登录一个有额度的视频池账号' };
+        }
+        prj.platform = bestVid.platform;
+        prj.lockedPlatform = bestVid.platform;
+        prj.platforms = [bestVid.platform];
+        prj.strictPlatform = false;
+      }
     }
     let count = 0;
     for (const sh of prj.shots) {
@@ -1199,7 +1227,7 @@ class Engine {
   poolHasRelayAccount(platform) {
     if (!platform) return false;
     const pMeta = byId(platform);
-    const cost = pMeta ? pMeta.videoCost : 1;
+    const cost = pMeta ? (pMeta.supportsVideo === false ? (pMeta.imageCost || 1) : (pMeta.videoCost || 1)) : 1;
     const accs = this.state.accounts.filter((a) => a.platform === platform);
     return accs.some((a) => a.busy || S.qcAccount(a, cost).ok);
   }
@@ -1229,6 +1257,11 @@ class Engine {
       if (titleContains && !String(p.title || '').includes(titleContains)) continue;
       const movable = p.shots.filter((sh) => sh.status === 'queued' || sh.status === 'failed');
       if (!movable.length) continue;
+      // 能力防误迁：包含视频阶段待拍镜头的项目绝不允许迁移到纯生图池（如 ChatGPT 或未开视频开关的 Gemini）
+      const hasVideoPending = movable.some((sh) => sh.stage === 'video');
+      const destCanVideo = dest.supportsVideo !== false
+        || (dest.id === 'gemini' && this.state.accounts.some((a) => a.platform === 'gemini' && a.enabled && a.loggedIn && a.geminiAllowVideo));
+      if (hasVideoPending && !destCanVideo) continue;
       const curHasRelay = curPool ? this.poolHasRelayAccount(curPool) : false;
       // 同平台仍有可用额度账号时：优先保护单平台指定任务与同池轮询，严禁提前跨池；
       // 若老板明确授权强转（force:true）或原池已彻底无任何可接力额度号（!curHasRelay），允许切到健康平台接力完成！
@@ -1289,12 +1322,14 @@ class Engine {
     const now = Date.now();
     return PLATFORMS.map((p) => {
       const accs = this.state.accounts.filter((a) => a.platform === p.id);
-      const minCost = Math.max(1, p.videoCost || 1);
+      const minCost = Math.max(1, p.supportsVideo === false ? (p.imageCost || 1) : (p.videoCost || 1));
       const usable = accs.filter((a) => a.enabled && a.loggedIn && a.credits >= minCost && (!a.cooldownUntil || a.cooldownUntil <= now));
       return {
         platform: p.id,
         name: p.name,
         adapterReady: !!p.adapterReady,
+        supportsImage: p.supportsImage !== false,
+        supportsVideo: p.supportsVideo !== false,
         quotaUnit: p.quotaUnit || '积分',
         accounts: accs.length,
         usable: usable.length,

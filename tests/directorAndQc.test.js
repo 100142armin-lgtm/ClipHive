@@ -327,9 +327,9 @@ test('方式 A 以图锁图闭环：镜头1定妆锚点自动继承给后续镜�
     assert.equal(firstJobs.length, 1);
     assert.equal(firstJobs[0].shot.index, 1);
 
-    // 2. 镜头 1 出图后，镜头 2 自动继承镜头 1 首帧图作为 sourceImage & anchorImage！
+    // 2. 镜头 1 出图后，镜头 2 自动继承镜头 1 首帧图作为 sourceImage & anchorImage！（测试单步跳过同 IP 错峰等待）
     S.complete(eng.state, firstJobs[0], { ok: true, file: img1 });
-    const nextJobs = S.dispatch(eng.state);
+    const nextJobs = S.dispatch(eng.state, { sameIpStagger: false });
     assert.equal(nextJobs.length, 1);
     assert.equal(nextJobs[0].shot.index, 2);
     assert.equal(nextJobs[0].shot.sourceImage, img1);

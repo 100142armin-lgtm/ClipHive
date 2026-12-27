@@ -750,11 +750,12 @@ export default function Review({ s, goSettings }: { s: AppState; goSettings?: ()
                             style={{ width: 'auto', fontSize: '.78rem', padding: '.26rem .45rem' }}
                             title="选择接下来拍视频要使用的平台池"
                           >
-                            <option value="">视频池：沿用当前 ({p.lockedPlatform || p.platform || '默认'})</option>
+                            <option value="">视频池：自动接力 ({p.lockedPlatform || p.platform || '默认'})</option>
                             <option value="muse">视频池：Muse AI</option>
                             <option value="flow">视频池：Google Flow</option>
                             <option value="vids">视频池：Google Vids</option>
                             <option value="dreamina">视频池：Dreamina (即梦国际)</option>
+                            <option value="dola">视频池：Dola (Seedance)</option>
                             <option value="vidu">视频池：Vidu</option>
                           </select>
                           <button

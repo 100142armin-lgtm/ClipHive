@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Account, AppState, Platform } from '../types';
+import PlatformLogo from '../components/PlatformLogo';
 
 const AVATAR_GRADIENTS = [
   'linear-gradient(135deg, #2563eb, #4f46e5)',
@@ -68,6 +69,9 @@ function formatQuota(a: Account, p?: Platform) {
   if ((a.platform === 'dreamina' || a.platform === 'vidu') && q && typeof q.remainingCredits === 'number') {
     return `剩余 ${q.remainingCredits} 积分`;
   }
+  if ((a.platform === 'gemini' || a.platform === 'chatgpt' || a.platform === 'dola') && q && q.remainingLabel) {
+    return q.remainingLabel;
+  }
   if (!q || q.usedPercent === undefined || q.usedPercent === null) return `预估剩余 ${a.credits} ${unit}`;
   const parts = [`本周已用 ${q.usedPercent}%`];
   if (q.resetsOn) parts.push(`重置 ${q.resetsOn}`);
@@ -94,7 +98,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
   const [editing, setEditing] = useState<Account | null>(null);
-  const [ef, setEf] = useState({ email: '', displayName: '', proxy: '', totp: '', clearTotp: false, flowModelPreset: '', flowModelCustom: '', flowProject: '' });
+  const [ef, setEf] = useState({ email: '', displayName: '', proxy: '', totp: '', clearTotp: false, flowModelPreset: '', flowModelCustom: '', flowProject: '', geminiAllowVideo: false });
 
   // 批量添加表单默认在无账号时自动展开，有账号时可一键展开
   const [showAddForm, setShowAddForm] = useState(s.accounts.length === 0);
@@ -165,7 +169,9 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
           ? `剩余 ${r.quota.remainingCredits} 点`
           : (a.platform === 'dreamina' || a.platform === 'vidu') && r.quota?.remainingCredits != null
             ? `剩余 ${r.quota.remainingCredits} 积分`
-            : `本周已用 ${r.quota?.usedPercent ?? 0}%`;
+            : r.quota?.remainingLabel
+              ? r.quota.remainingLabel
+              : `本周已用 ${r.quota?.usedPercent ?? 0}%`;
       flash(r.ok ? `✅ ${a.displayName || a.email} 额度与头像已刷新（${detail}）` : `⚠ ${a.email}：${r.error}`);
     } finally { setCheckingId(null); }
   };
@@ -192,6 +198,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
       flowModelPreset: isPreset ? savedModel : '__custom__',
       flowModelCustom: isPreset ? '' : savedModel,
       flowProject: a.flowProject || '',
+      geminiAllowVideo: !!a.geminiAllowVideo,
     });
   };
 
@@ -206,6 +213,9 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
       patch.flowModel = (ef.flowModelPreset === '__custom__' ? ef.flowModelCustom : ef.flowModelPreset).trim();
       patch.flowProject = ef.flowProject.trim();
     }
+    if (editing.platform === 'gemini') {
+      patch.geminiAllowVideo = !!ef.geminiAllowVideo;
+    }
     if (ef.clearTotp) patch.totp = '';
     else if (ef.totp.trim()) patch.totp = ef.totp.trim();
     await window.hive.updateAccount(editing.id, patch);
@@ -216,21 +226,57 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
   return (
     <>
       <div className="page-head">
-        <h2>多平台独立账号池管理 <span className="muted">（免存密码 · 批量贴邮箱 · 独立隔离浏览器登录）</span></h2>
+        <h2>多平台独立账号池管理 <span className="muted">（免存密码 · 批量贴邮箱 · 全 8 平台统一防风控隔离）</span></h2>
         <div className="row">
           <button className="btn sm" onClick={() => setShowAddForm(!showAddForm)}>{showAddForm ? '收起批量添加' : '＋ 批量添加队员'}</button>
           <button className="btn ghost sm" onClick={() => setShowLauncher(!showLauncher)}>{showLauncher ? '收起多开器' : '🚀 多开无痕注册器'}</button>
         </div>
       </div>
 
-      {/* 五大平台池实时额度概览卡 */}
-      <div className="grid g5" style={{ marginBottom: '1rem' }}>
+      {/* 全 8 平台统一防风控护盾条 */}
+      <div
+        className="card"
+        style={{
+          padding: '.6rem .9rem',
+          marginBottom: '.85rem',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '.75rem',
+          flexWrap: 'wrap',
+          borderColor: 'rgba(61, 220, 151, .35)',
+        }}
+      >
+        <div style={{ fontSize: '.82rem', lineHeight: 1.5 }}>
+          <strong style={{ color: 'var(--ok)' }}>🛡️ 全 8 平台统一多号防风控已开启：</strong>
+          独立会话分区 · 纯净 Chrome UA（去 Electron 痕迹）· WebRTC 防漏真实 IP · 硬件指纹权限隔离 · 拟人点击与分段输入 · 同 IP / 同谷歌号串行错峰（5~12s）· 遇人机验证即刻停手
+        </div>
+        <label style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: '.4rem', fontSize: '.8rem', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+          <input
+            type="checkbox"
+            style={{ width: 'auto' }}
+            checked={s.settings.sameIpStagger !== false}
+            onChange={(e) => window.hive.setSettings({ sameIpStagger: e.target.checked })}
+          />
+          <span>同 IP 串行错峰护号</span>
+        </label>
+      </div>
+
+      {/* 八大平台池实时额度概览卡 */}
+      <div className="grid g4" style={{ marginBottom: '1rem' }}>
         {plats.map((p) => {
           const list = s.accounts.filter((a) => a.platform === p.id);
           const ready = list.filter((a) => a.enabled && a.loggedIn && (!a.cooldownUntil || a.cooldownUntil <= Date.now())).length;
           const totalCredits = list.reduce((n, a) => n + (a.enabled ? a.credits : 0), 0);
-          const maxCap = Math.max(1, list.length * (p.id === 'muse' ? 100 : p.id === 'vids' ? 500 : p.id === 'flow' ? 1000 : p.id === 'dreamina' ? 500 : 10));
+          const maxCap = Math.max(1, list.length * (p.id === 'muse' ? 100 : p.id === 'vids' ? 500 : p.id === 'flow' ? 1000 : p.id === 'dreamina' ? 500 : p.id === 'gemini' ? 20 : p.id === 'chatgpt' ? 10 : 10));
           const pct = list.length ? Math.min(100, Math.round((totalCredits / maxCap) * 100)) : 0;
+          const sharedIpCounts = new Map<string, number>();
+          for (const a of list) {
+            if (!a.enabled) continue;
+            const k = (a.proxy || '').trim().toLowerCase() || '__system__';
+            sharedIpCounts.set(k, (sharedIpCounts.get(k) || 0) + 1);
+          }
+          const maxSameIp = Math.max(0, ...Array.from(sharedIpCounts.values()));
           const active = poolTab === p.id;
           return (
             <div
@@ -239,14 +285,27 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
               style={{ padding: '.8rem .95rem', cursor: 'pointer' }}
               onClick={() => { setPoolTab(active ? 'all' : p.id); setAddPlat(p.id); }}
             >
-              <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap' }}>
-                <strong style={{ fontSize: '.9rem' }}>{p.name}</strong>
+              <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap', gap: '.3rem' }}>
+                <span className="row" style={{ gap: '.4rem', flexWrap: 'nowrap', minWidth: 0 }}>
+                  <PlatformLogo id={p.id} size={18} />
+                  <strong style={{ fontSize: '.88rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</strong>
+                </span>
                 <span className={`tag ${ready > 0 ? 't-approved' : 't-queued'}`}>{ready}/{list.length} 可用</span>
               </div>
-              <div className="big" style={{ fontSize: '1.45rem', marginTop: '.35rem' }}>
-                {totalCredits}<small> {p.quotaUnit || '积分'}</small>
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline', marginTop: '.35rem' }}>
+                <div className="big" style={{ fontSize: '1.4rem' }}>
+                  {totalCredits}<small> {p.quotaUnit || '积分'}</small>
+                </div>
+                <span className="muted" style={{ fontSize: '.72rem' }}>
+                  {p.supportsVideo === false ? '🖼️ 生图专池' : '🎬 图+视频'}
+                </span>
               </div>
-              <div className={`qbar ${pct <= 15 ? 'low' : pct <= 35 ? 'mid' : ''}`} style={{ marginTop: '.45rem' }}>
+              {maxSameIp >= 4 && (
+                <div style={{ fontSize: '.72rem', color: 'var(--warn)', marginTop: '.25rem' }} title={`该平台有 ${maxSameIp} 个启用账号共用同一 IP，系统已自动串行错峰；建议超过 3 个号时为多余账号配置独立代理`}>
+                  ⚠ {maxSameIp} 号同 IP（已自动错峰 · 建议配独立代理）
+                </div>
+              )}
+              <div className={`qbar ${pct <= 15 ? 'low' : pct <= 35 ? 'mid' : ''}`} style={{ marginTop: '.4rem' }}>
                 <i style={{ width: `${pct}%` }} />
               </div>
             </div>
@@ -378,11 +437,23 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
         <div className="row" style={{ marginBottom: '.8rem', flexWrap: 'wrap', gap: '.5rem' }}>
           <div className="seg">
             <button className={poolTab === 'all' ? 'on' : ''} onClick={() => setPoolTab('all')}>全部 ({s.accounts.length})</button>
-            {plats.map((p) => (
-              <button key={p.id} className={poolTab === p.id ? 'on' : ''} onClick={() => { setPoolTab(p.id); setAddPlat(p.id); }}>
-                {p.name} ({s.accounts.filter((a) => a.platform === p.id).length})
-              </button>
-            ))}
+            {plats.map((p) => {
+              const cnt = s.accounts.filter((a) => a.platform === p.id).length;
+              const active = poolTab === p.id;
+              return (
+                <button
+                  key={p.id}
+                  className={`pool-logo-tab ${active ? 'on' : ''}`}
+                  data-tip={`${p.name} (${cnt})`}
+                  title={`${p.name} (${cnt})`}
+                  aria-label={`${p.name} (${cnt})`}
+                  onClick={() => { setPoolTab(p.id); setAddPlat(p.id); }}
+                >
+                  <PlatformLogo id={p.id} size={18} active={active} />
+                  <span style={{ fontSize: '.78rem', fontWeight: 700, opacity: active ? 1 : 0.8 }}>{cnt}</span>
+                </button>
+              );
+            })}
           </div>
           <div className="spacer" />
           <button
@@ -421,7 +492,10 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
               return (
                 <tr key={a.id}>
                   <td>
-                    <b>{p?.name || a.platform}</b>
+                    <div className="row" style={{ gap: '.38rem', flexWrap: 'nowrap' }}>
+                      <PlatformLogo id={a.platform} size={16} />
+                      <b>{p?.name || a.platform}</b>
+                    </div>
                     {a.quota?.plan && <div className="muted" style={{ fontSize: '.78rem' }}>{a.quota.plan}</div>}
                   </td>
                   <td>
@@ -465,6 +539,20 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
                             )}
                           </div>
                         )}
+                        {a.platform === 'gemini' && (
+                          <div className="row" style={{ gap: '.3rem', marginTop: '.28rem', flexWrap: 'wrap' }}>
+                            <span className="tag t-approved" style={{ fontSize: '.7rem' }}>
+                              {a.geminiAllowVideo ? '🎬 Pro 图+视频' : '🖼️ 生图专池'}
+                            </span>
+                          </div>
+                        )}
+                        {a.platform === 'chatgpt' && (
+                          <div className="row" style={{ gap: '.3rem', marginTop: '.28rem', flexWrap: 'wrap' }}>
+                            <span className="tag t-approved" style={{ fontSize: '.7rem' }}>
+                              🖼️ 免费/付费通用生图
+                            </span>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -484,7 +572,13 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
                     <div>{formatQuota(a, p)}</div>
                     {p?.adapterReady && a.quota?.error && <div className="bad-t" style={{ fontSize: '.8rem' }}>{a.quota.error}</div>}
                   </td>
-                  <td className="muted" style={{ fontSize: '.84rem' }}>{a.proxy || '系统代理'}</td>
+                  <td className="muted" style={{ fontSize: '.8rem' }}>
+                    {a.proxy ? (
+                      <span style={{ color: 'var(--ok)' }} title={`独立代理：${a.proxy}（与其他代理号互不关联、支持并行）`}>🟢 独立代理</span>
+                    ) : (
+                      <span title="使用本机系统代理 / VPN；同平台多号共用时已自动开启 5~12s 串行错峰护号">🟡 系统代理·错峰</span>
+                    )}
+                  </td>
                   <td>
                     <div className="row" style={{ gap: '.35rem', flexWrap: 'wrap' }}>
                       <button
@@ -503,17 +597,19 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
                           {checkingId === a.id ? '读取中…' : '📊 测额度'}
                         </button>
                       )}
-                      {(a.platform === 'vids' || a.platform === 'flow') && (
+                      {(a.platform === 'vids' || a.platform === 'flow' || a.platform === 'gemini') && (
                         <button
                           className="btn ghost sm"
-                          title="同一个 Google 账号共享登录态，一键同步到另一个平台池（额度各自独立）"
+                          title="同一个 Google 账号共享登录态，一键打通 Flow + Vids + Gemini 三个平台池（登一次 3 边全通，额度各自独立）"
                           onClick={async () => {
                             const r = await window.hive.cloneGoogleAccount(a.id);
-                            const targetName = r.targetPlat === 'flow' ? 'Google Flow' : 'Google Vids';
-                            flash(r.existed ? `ℹ️ ${a.email} 已存在于 ${targetName} 池中` : `✅ 已将 ${a.email} 共享同步到 ${targetName} 池（免重复登录，额度独立计算）`);
+                            const createdNames = (r.created || []).map((c) => (c.platform === 'flow' ? 'Google Flow' : c.platform === 'vids' ? 'Google Vids' : 'Gemini')).join('、');
+                            flash(r.existed
+                              ? `ℹ️ ${a.email} 已在 Flow / Vids / Gemini 三个谷歌池全部打通！`
+                              : `✅ 已将 ${a.email} 一键打通同步到【${createdNames}】（1 登 3 通免重复登录，各池额度独立计算）`);
                           }}
                         >
-                          🔗 同步{a.platform === 'vids' ? 'Flow' : 'Vids'}
+                          🔗 一键3通(谷歌)
                         </button>
                       )}
                       {a.hasTotp && (
@@ -577,6 +673,23 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
                 />
                 <div className="muted" style={{ fontSize: '.75rem', marginTop: '.25rem', lineHeight: 1.45 }}>
                   提示：直接粘贴自己专属专案的浏览器链接最稳最快；填专案名称时软件会自动在 Flow 首页按名精准查找进入，找不到绝不乱进同事画布。
+                </div>
+              </div>
+            )}
+            {editing.platform === 'gemini' && (
+              <div style={{ marginTop: '.75rem', padding: '.7rem .8rem', borderRadius: '.65rem', background: 'var(--bg)', border: '1px solid var(--line)' }}>
+                <div style={{ fontWeight: 700, fontSize: '.86rem', marginBottom: '.35rem' }}>✨ Google Gemini 账号配置</div>
+                <label style={{ fontWeight: 400, display: 'flex', alignItems: 'center', gap: '.45rem', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={ef.geminiAllowVideo}
+                    onChange={(e) => setEf({ ...ef, geminiAllowVideo: e.target.checked })}
+                  />
+                  <span>允许本账号接视频任务（仅 Google AI Pro / Ultra 付费号建议开启）</span>
+                </label>
+                <div className="muted" style={{ fontSize: '.75rem', marginTop: '.3rem', lineHeight: 1.45 }}>
+                  提示：普通免费谷歌号默认仅用于高质量生首帧图，自动避免误派视频任务报错；且与同邮箱的 Flow / Vids 共享登录态。
                 </div>
               </div>
             )}

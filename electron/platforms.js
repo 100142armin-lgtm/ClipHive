@@ -1,4 +1,7 @@
-// 平台注册表：四大独立平台账号池（严格分池，额度仅在本平台池内多账号轮替，绝不跨平台串池）
+// 平台注册表：八大独立平台账号池（严格分池，额度仅在本平台池内多账号轮替，绝不跨平台串池）
+// 注：Google 系（flow / vids / gemini）同邮箱共享浏览器登录态（1 登 3 通），各自额度账本完全独立
+const GOOGLE_SHARED_PLATFORMS = ['flow', 'vids', 'gemini'];
+
 const PLATFORMS = [
   {
     id: 'muse',
@@ -11,6 +14,8 @@ const PLATFORMS = [
     imageCost: 2,
     oauthOnly: false,
     adapterReady: true,
+    supportsImage: true,
+    supportsVideo: true,
     quotaUnit: '%',
   },
   {
@@ -24,6 +29,8 @@ const PLATFORMS = [
     imageCost: 0,
     oauthOnly: true,
     adapterReady: true,
+    supportsImage: true,
+    supportsVideo: true,
     quotaUnit: '点',
   },
   {
@@ -37,7 +44,39 @@ const PLATFORMS = [
     imageCost: 0,
     oauthOnly: true,
     adapterReady: true,
+    supportsImage: true,
+    supportsVideo: true,
     quotaUnit: '秒',
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    url: 'https://gemini.google.com/app',
+    homeUrl: 'https://gemini.google.com/app',
+    loginUrl: 'https://gemini.google.com/app',
+    dailyFree: 20,
+    videoCost: 5,
+    imageCost: 1,
+    oauthOnly: true,
+    adapterReady: true,
+    supportsImage: true,
+    supportsVideo: false,
+    quotaUnit: '张',
+  },
+  {
+    id: 'chatgpt',
+    name: 'ChatGPT',
+    url: 'https://chatgpt.com/',
+    homeUrl: 'https://chatgpt.com/',
+    loginUrl: 'https://chatgpt.com/',
+    dailyFree: 3,
+    videoCost: 0,
+    imageCost: 1,
+    oauthOnly: false,
+    adapterReady: true,
+    supportsImage: true,
+    supportsVideo: false,
+    quotaUnit: '张',
   },
   {
     id: 'dreamina',
@@ -50,6 +89,8 @@ const PLATFORMS = [
     imageCost: 2,
     oauthOnly: false,
     adapterReady: true,
+    supportsImage: true,
+    supportsVideo: true,
     quotaUnit: '积分',
   },
   {
@@ -63,6 +104,8 @@ const PLATFORMS = [
     imageCost: 0,
     oauthOnly: false,
     adapterReady: true,
+    supportsImage: true,
+    supportsVideo: true,
     quotaUnit: '次',
   },
   {
@@ -76,10 +119,22 @@ const PLATFORMS = [
     imageCost: 2,
     oauthOnly: false,
     adapterReady: true,
+    supportsImage: true,
+    supportsVideo: true,
     quotaUnit: '积分',
   },
 ];
 
 const byId = (id) => PLATFORMS.find((p) => p.id === id) || null;
 
-module.exports = { PLATFORMS, byId };
+/** 判断指定账号是否具备执行目标阶段（image / video）的能力，防止视频任务误派给纯生图池 */
+function accountSupportsStage(acc, stage = 'video') {
+  if (!acc) return false;
+  const p = byId(acc.platform);
+  if (!p) return false;
+  if (stage === 'image') return p.supportsImage !== false;
+  if (p.id === 'gemini') return Boolean(acc.geminiAllowVideo);
+  return p.supportsVideo !== false;
+}
+
+module.exports = { PLATFORMS, GOOGLE_SHARED_PLATFORMS, byId, accountSupportsStage };

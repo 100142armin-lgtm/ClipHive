@@ -2,6 +2,7 @@
 import type { AppState, LogEntry, MotionPreset, Platform } from '../types';
 import { computePlatformSpeeds, formatDuration } from '../utils/time';
 import NativeCaptainPane, { type NativeCaptainHandle } from '../components/NativeCaptainPane';
+import PlatformLogo from '../components/PlatformLogo';
 
 type BossPreset = { id: string; name: string; url: string; badge: string };
 const BOSS_PRESETS: BossPreset[] = [
@@ -403,6 +404,8 @@ export default function Commander({
     if (a.platform === 'vids') return Math.max(0, Math.min(100, Math.round((a.credits / 500) * 100)));
     if (a.platform === 'flow') return Math.max(0, Math.min(100, Math.round((a.credits / 1000) * 100)));
     if (a.platform === 'dreamina') return Math.max(0, Math.min(100, Math.round((a.credits / 500) * 100)));
+    if (a.platform === 'gemini') return Math.max(0, Math.min(100, Math.round((a.credits / 20) * 100)));
+    if (a.platform === 'chatgpt') return Math.max(0, Math.min(100, Math.round((a.credits / 10) * 100)));
     return Math.max(0, Math.min(100, a.credits * 10));
   };
 
@@ -498,22 +501,28 @@ export default function Commander({
                 )}
               </div>
 
-              {/* 单行平台硬锁条 */}
-              <div className={`cmd-lock-bar ${s.settings.lockedPlatform ? 'locked' : ''}`} title={lockedPlatName ? `已锁死单一平台：仅限 ${lockedPlatName}，其他平台绝不插手` : '点击锁死单平台，或保持自由调度'}>
+              {/* 单行平台硬锁 Logo 条（悬浮即显示平台名字，绝不溢出） */}
+              <div className={`cmd-lock-bar ${s.settings.lockedPlatform ? 'locked' : ''}`} title={lockedPlatName ? `已锁死单一平台：仅限 ${lockedPlatName}，其他平台绝不插手` : '点击平台 Logo 锁死单平台，或点击首位图标保持自由调度'}>
                 {[
-                  { id: '', label: '自由' },
-                  { id: 'muse', label: 'Muse' },
-                  { id: 'vids', label: 'Vids' },
-                  { id: 'flow', label: 'Flow' },
+                  { id: '', label: '自由调度' },
+                  { id: 'muse', label: 'Muse AI' },
+                  { id: 'vids', label: 'Google Vids' },
+                  { id: 'flow', label: 'Google Flow' },
+                  { id: 'gemini', label: 'Gemini' },
+                  { id: 'chatgpt', label: 'ChatGPT' },
                   { id: 'dreamina', label: 'Dreamina' },
                   { id: 'dola', label: 'Dola' },
                   { id: 'vidu', label: 'Vidu' },
                 ].map((opt) => {
                   const on = (s.settings.lockedPlatform || '') === opt.id;
+                  const tip = opt.id && on ? `🔒 已锁定：${opt.label}` : opt.label;
                   return (
                     <button
                       key={opt.id || 'free'}
                       className={`cmd-lock-btn ${on ? 'on' : ''}`}
+                      data-tip={tip}
+                      title={tip}
+                      aria-label={tip}
                       onClick={async () => {
                         await window.hive.setSettings({ lockedPlatform: opt.id });
                         const txt = opt.id
@@ -523,7 +532,7 @@ export default function Commander({
                         window.hive.logsAdd('info', 'system', txt).catch(() => {});
                       }}
                     >
-                      {opt.id && on ? `🔒${opt.label}` : opt.label}
+                      <PlatformLogo id={opt.id || 'free'} size={17} active={on} />
                     </button>
                   );
                 })}
@@ -677,7 +686,7 @@ export default function Commander({
                   {(() => {
                     const spd = computePlatformSpeeds(s);
                     if (!spd.platforms.length && !spd.qcCount) return null;
-                    const shortName = (id: string) => id === 'flow' ? 'Flow' : id === 'vids' ? 'Vids' : id === 'muse' ? 'Muse' : id === 'dreamina' ? 'Dreamina' : id === 'dola' ? 'Dola' : id === 'vidu' ? 'Vidu' : id;
+                    const shortName = (id: string) => id === 'flow' ? 'Flow' : id === 'vids' ? 'Vids' : id === 'muse' ? 'Muse' : id === 'gemini' ? 'Gemini' : id === 'chatgpt' ? 'ChatGPT' : id === 'dreamina' ? 'Dreamina' : id === 'dola' ? 'Dola' : id === 'vidu' ? 'Vidu' : id;
                     return (
                       <div
                         style={{

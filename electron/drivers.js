@@ -3,6 +3,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const ffmpegMgr = require('./ffmpegManager');
 const postProcess = require('./postProcess');
+const { CHALLENGE_PROBE_SCRIPT } = require('./antiRisk');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const resolveFfmpeg = (bin) => (bin && bin !== 'ffmpeg' ? bin : ffmpegMgr.getFfmpegBin());
@@ -402,6 +403,14 @@ function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, al
       const res = await ad.generate({ win, account, project, stage, shot, dataDir, aspectRatio, onStep, isCancelled });
       if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
       if (!res.ok) {
+        // 全 8 平台统一「遇人机验证即刻停手」安全网：若任意平台失败实因弹出 Cloudflare / reCAPTCHA / 滑块验证，自动升级为 CAPTCHA 立即休眠 30 分钟护号，绝不盲目连撞 3 次！
+        if (res.code !== 'CAPTCHA' && res.code !== 'NO_CREDITS' && res.code !== 'POLICY_BLOCKED' && win && !win.isDestroyed()) {
+          const ch = await win.webContents.executeJavaScript(CHALLENGE_PROBE_SCRIPT, true).catch(() => null);
+          if (ch && ch.detected) {
+            res.code = 'CAPTCHA';
+            res.message = `平台触发人机安全验证（${ch.kind}），已立即停手并保护冷却该号，请点「打开窗口」手动验证一次`;
+          }
+        }
         res.pageSnapshot = await capturePageSnapshot(win);
         return res;
       }

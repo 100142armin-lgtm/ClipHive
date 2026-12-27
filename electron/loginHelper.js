@@ -151,7 +151,7 @@ function detectLoggedInScript(platform = '') {
       if (hasLoginForm) return { loggedIn: false, reason: 'login_form' };
 
       if (plat === 'muse') {
-        if (!/muse\\.ai$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        if (!/(?:^|\\.)muse\\.ai$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
         const bodyTxt = (document.body ? document.body.innerText : '').slice(0, 1200);
         if (/log in or create an account|continue with email|sign in to muse/i.test(bodyTxt) && !document.querySelector('[data-testid="hatch-dock-more"]')) {
           return { loggedIn: false, reason: 'muse_login_gate' };
@@ -165,7 +165,7 @@ function detectLoggedInScript(platform = '') {
       }
 
       if (plat === 'flow') {
-        if (!/(?:flow\\.google\\.com|labs\\.google)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        if (!/(?:^|\\.)(?:flow\\.google\\.com|labs\\.google)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
         const hasAccountUi = Boolean(
           document.querySelector('flow-header-user-icon') ||
           Array.from(document.querySelectorAll('button, a')).some((el) => vis(el) && /Google\\s*(?:帳戶|账号|Account)|帳戶詳細資料|账户详细信息|Account details/i.test(el.getAttribute('aria-label') || ''))
@@ -177,14 +177,43 @@ function detectLoggedInScript(platform = '') {
       }
 
       if (plat === 'vids') {
-        if (!/docs\\.google\\.com$/i.test(host) || !/^\\/videos\\//i.test(pathname)) return { loggedIn: false, reason: 'wrong_host' };
+        if (!/(?:^|\\.)docs\\.google\\.com$/i.test(host) || !/^\\/videos\\//i.test(pathname)) return { loggedIn: false, reason: 'wrong_host' };
         const hasAccountUi = Array.from(document.querySelectorAll('a, button')).some((el) => vis(el) && /Google\\s*(?:帳戶|账号|Account)/i.test(el.getAttribute('aria-label') || ''));
         const ok = hasAccountUi || Boolean(document.querySelector('#docs-titlebar-container, [role="application"]'));
         return { loggedIn: ok, reason: ok ? 'vids_ready' : 'vids_waiting' };
       }
 
+      if (plat === 'gemini') {
+        if (!/(?:^|\\.)gemini\\.google\\.com$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const hasSignedOutUi = Boolean(
+          Array.from(document.querySelectorAll('top-bar-actions .signed-out-buttons, [data-test-id="signed-out-disclaimer"]')).some(vis) ||
+          Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:sign in|log in|登录|登入)$/i.test((b.innerText || '').trim()))
+        );
+        const hasEditor = Array.from(document.querySelectorAll('rich-textarea div.ql-editor[role="textbox"][contenteditable="true"], [role="textbox"][contenteditable="true"]')).some(vis);
+        const hasAccountUi = Array.from(document.querySelectorAll('a, button')).some((el) => vis(el) && /Google\\s*(?:帳戶|账号|Account)/i.test(el.getAttribute('aria-label') || ''));
+        const ok = (hasEditor || hasAccountUi) && !hasSignedOutUi;
+        return { loggedIn: ok, reason: ok ? 'gemini_ready' : 'gemini_waiting' };
+      }
+
+      if (plat === 'chatgpt') {
+        if (!/(?:^|\\.)(?:chatgpt\\.com|chat\\.openai\\.com)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        const hasChallenge = Boolean(
+          document.querySelector('iframe[src*="challenges.cloudflare.com"], #cf-turnstile, input[name="cf-turnstile-response"]') ||
+          /verify you are human|确认您是真人|just a moment/i.test((document.body ? document.body.innerText : '').slice(0, 800))
+        );
+        if (hasChallenge) return { loggedIn: false, reason: 'chatgpt_challenge' };
+        const hasAuthBtn = Boolean(
+          Array.from(document.querySelectorAll('[data-testid="login-button"], [data-testid="signup-button"]')).some(vis) ||
+          Array.from(document.querySelectorAll('button, a')).some((b) => vis(b) && /^(?:log in|sign in|sign up|登录|登入|免费注册|注册)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()))
+        );
+        const hasProfile = Boolean(document.querySelector('[data-testid="profile-button"], img[alt="User"]'));
+        const hasComposer = Array.from(document.querySelectorAll('#prompt-textarea, textarea#mobile-composer-prompt, [data-mobile-composer-prompt], textarea[name="prompt"], div.ProseMirror[contenteditable="true"]')).some(vis);
+        const ok = (hasProfile || hasComposer) && !hasAuthBtn;
+        return { loggedIn: ok, reason: ok ? 'chatgpt_ready' : 'chatgpt_waiting' };
+      }
+
       if (plat === 'dreamina') {
-        if (!/dreamina\\.capcut\\.com$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        if (!/(?:^|\\.)dreamina\\.capcut\\.com$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
         const hasLoginGate = Array.from(document.querySelectorAll('[class*="login-button-wrapper"], [class*="project-login-prompt"]')).some(vis)
           || Array.from(document.querySelectorAll('button, a, div[role="button"]')).some((b) => vis(b) && /^(?:sign in|log in|sign up|登录|登入|登入\\s*免費點數|登入開始創作|登录\\/注册)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()));
         const hasUi = Array.from(document.querySelectorAll('div.tiptap.ProseMirror[contenteditable="true"], textarea, [class*="credit" i], [class*="avatar" i]')).some(vis);
@@ -202,7 +231,7 @@ function detectLoggedInScript(platform = '') {
       }
 
       if (plat === 'vidu') {
-        if (!/vidu\\.(?:com|cn)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
+        if (!/(?:^|\\.)vidu\\.(?:com|cn)$/i.test(host)) return { loggedIn: false, reason: 'wrong_host' };
         const signInBtn = Array.from(document.querySelectorAll('header button, [role="banner"] button, header a, [role="banner"] a, button, a')).some((b) =>
           vis(b) && /^(?:sign in|log in|登录|登入|登录\\/注册)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim())
         );

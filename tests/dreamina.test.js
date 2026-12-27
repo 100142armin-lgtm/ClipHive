@@ -4,8 +4,8 @@ const { PLATFORMS, byId } = require('../electron/platforms');
 const { adapters } = require('../electron/adapters');
 const dreamina = require('../electron/adapters/dreamina');
 
-test('平台注册表包含 Dreamina（即梦国际版）并完整保留 Vidu（共 6 大独立池）', () => {
-  assert.equal(PLATFORMS.length, 6);
+test('平台注册表包含 Dreamina（即梦国际版）并完整保留 Vidu（共 8 大独立池）', () => {
+  assert.equal(PLATFORMS.length, 8);
   const dr = byId('dreamina');
   assert.ok(dr);
   assert.equal(dr.adapterReady, true);

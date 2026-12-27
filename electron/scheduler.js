@@ -1,7 +1,8 @@
 // 调度核心（纯逻辑，无 Electron 依赖，可单测）
 // 数据模型：Project → Shot → versions[]（资产版本）
 // Shot.stage: image | video ; Shot.status: queued | running | review | approved | rejected | failed
-const { byId } = require('./platforms');
+const { byId, accountSupportsStage } = require('./platforms');
+const { normalizeIpBucket, normalizeGoogleIdentityBucket, sameIpStaggerMs } = require('./antiRisk');
 
 let _id = 0;
 const uid = (p) => `${p}_${Date.now().toString(36)}_${(++_id).toString(36)}`;
@@ -18,14 +19,49 @@ function qcAccount(acc, cost) {
   return { ok: true };
 }
 
-/** 在允许的平台中挑选账号：优先剩余积分最多的账号（均衡消耗，避免单号被打爆） */
-function pickAccount(accounts, allowedPlatforms, stage, excludeIds = []) {
+/** 在允许的平台中挑选账号：优先剩余积分最多的账号（均衡消耗，避免单号被打爆）；
+ *  全 8 平台一视同仁强制执行：
+ *  1) 平台阶段能力校验（防止视频任务误派给纯生图池）
+ *  2) 同 IP 同平台多号错峰锁（共用同一 IP 的同平台多号禁止并发，且轮询间隔 5~12s；配独立代理则允许并行）
+ *  3) 同 Google 邮箱跨产品错峰锁（同一谷歌号在 Flow / Vids / Gemini 之间不同时并发，切换间隔 5~12s） */
+function pickAccount(accounts, allowedPlatforms, stage, excludeIds = [], options = {}) {
+  const { sameIpStagger = false, ipStaggerUntil = null, now = Date.now() } = options || {};
+  const busyBuckets = new Set();
+  const busyGoogleIds = new Set();
+  const bucketCounts = new Map();
+  const googleIdCounts = new Map();
+  if (sameIpStagger) {
+    for (const a of accounts) {
+      if (!a.enabled || !a.loggedIn) continue;
+      const bKey = `${a.platform}|${normalizeIpBucket(a)}`;
+      bucketCounts.set(bKey, (bucketCounts.get(bKey) || 0) + 1);
+      if (a.busy) busyBuckets.add(bKey);
+      const gKey = normalizeGoogleIdentityBucket(a);
+      if (gKey) {
+        googleIdCounts.set(gKey, (googleIdCounts.get(gKey) || 0) + 1);
+        if (a.busy) busyGoogleIds.add(gKey);
+      }
+    }
+  }
   const cands = [];
   for (const acc of accounts) {
     if (excludeIds.includes(acc.id)) continue;
     if (allowedPlatforms.length && !allowedPlatforms.includes(acc.platform)) continue;
     const p = byId(acc.platform);
     if (!p) continue;
+    if (!accountSupportsStage(acc, stage)) continue;
+    if (sameIpStagger) {
+      const bKey = `${acc.platform}|${normalizeIpBucket(acc)}`;
+      if ((bucketCounts.get(bKey) || 0) >= 2) {
+        if (busyBuckets.has(bKey)) continue;
+        if (ipStaggerUntil && ipStaggerUntil[bKey] && ipStaggerUntil[bKey] > now) continue;
+      }
+      const gKey = normalizeGoogleIdentityBucket(acc);
+      if (gKey && (googleIdCounts.get(gKey) || 0) >= 2) {
+        if (busyGoogleIds.has(gKey)) continue;
+        if (ipStaggerUntil && ipStaggerUntil[gKey] && ipStaggerUntil[gKey] > now) continue;
+      }
+    }
     const cost = stage === 'image' ? p.imageCost : p.videoCost;
     if (qcAccount(acc, cost).ok) cands.push({ acc, cost });
   }
@@ -75,10 +111,15 @@ function createProject({ title, shots, platform = '', platforms = [], withImage 
   };
 }
 
-/** 全局队列：把所有 queued 的分镜按创建顺序分配账号；支持尾帧续写依赖、同条锁平台与全局平台硬锁 */
-function dispatch(state) {
+/** 全局队列：把所有 queued 的分镜按创建顺序分配账号；支持尾帧续写依赖、同条锁平台、全局平台硬锁与同 IP 错峰保护 */
+function dispatch(state, options = {}) {
   const jobs = [];
+  const now = options.now || Date.now();
   const globalLock = state.settings && state.settings.lockedPlatform ? String(state.settings.lockedPlatform) : '';
+  const sameIpStagger = options.sameIpStagger !== undefined
+    ? Boolean(options.sameIpStagger)
+    : Boolean(state.settings && state.settings.mode === 'real' && state.settings.sameIpStagger !== false);
+  const ipStaggerUntil = (state._ipStaggerUntil && typeof state._ipStaggerUntil === 'object') ? state._ipStaggerUntil : null;
   for (const prj of state.projects) {
     for (let idx = 0; idx < prj.shots.length; idx++) {
       const shot = prj.shots[idx];
@@ -109,16 +150,17 @@ function dispatch(state) {
       }
       let allowed = prj.lockPlatform && prj.lockedPlatform ? [prj.lockedPlatform] : prj.platforms;
       if (globalLock) allowed = [globalLock];
-      let picked = pickAccount(state.accounts, allowed, shot.stage, shot.triedAccounts);
+      const pickOpt = { sameIpStagger, ipStaggerUntil, now };
+      let picked = pickAccount(state.accounts, allowed, shot.stage, shot.triedAccounts, pickOpt);
       // 同平台所有账号都试过了 → 清空尝试记录，允许重新轮替
       if (!picked && shot.triedAccounts.length) {
         shot.triedAccounts = [];
-        picked = pickAccount(state.accounts, allowed, shot.stage, []);
+        picked = pickAccount(state.accounts, allowed, shot.stage, [], pickOpt);
       }
       if (!picked) continue;
       if (prj.lockPlatform && !prj.lockedPlatform) prj.lockedPlatform = picked.acc.platform;
       picked.acc.busy = true;
-      picked.acc.busySince = Date.now();
+      picked.acc.busySince = now;
       picked.acc.currentTaskTitle = `${prj.title}·镜头${shot.index}`;
       shot.status = 'running';
       shot.currentAccount = picked.acc.id;
@@ -130,13 +172,24 @@ function dispatch(state) {
   return jobs;
 }
 
-/** 任务完成回调：成功→待人工质检；失败→按错误类型回滚重派（防脱节） */
+/** 任务完成回调：成功→待人工质检；失败→按错误类型回滚重派（防脱节），并记录同 IP 错峰冷却时间 */
 function complete(state, job, result) {
   const { shot, account } = job;
+  const now = Date.now();
   account.busy = false;
   account.busySince = 0;
   account.currentTaskTitle = '';
-  account.lastActiveAt = Date.now();
+  account.lastActiveAt = now;
+  if (state && state.settings && state.settings.mode === 'real' && state.settings.sameIpStagger !== false) {
+    if (!state._ipStaggerUntil || typeof state._ipStaggerUntil !== 'object') {
+      Object.defineProperty(state, '_ipStaggerUntil', { value: {}, writable: true, enumerable: false, configurable: true });
+    }
+    const gap = sameIpStaggerMs();
+    const bKey = `${account.platform}|${normalizeIpBucket(account)}`;
+    state._ipStaggerUntil[bKey] = now + gap;
+    const gKey = normalizeGoogleIdentityBucket(account);
+    if (gKey) state._ipStaggerUntil[gKey] = now + gap;
+  }
   if (result.ok) {
     const finishedAt = Date.now();
     const startedAt = shot.startedAt || finishedAt;
@@ -208,10 +261,12 @@ function complete(state, job, result) {
     account.cooldownUntil = Date.now() + 30 * 60 * 1000;
     account.needsAttention = true;
   }
-  // 连续失败 3 次自动熔断冷却 2 分钟，防止单号反复失败触发平台风控或堵死队列
-  if (account.consecutiveFails >= 3 && (!account.cooldownUntil || account.cooldownUntil < Date.now() + 2 * 60 * 1000)) {
-    account.cooldownUntil = Date.now() + 2 * 60 * 1000;
+  // 渐进式风控退避（全 8 平台一视同仁）：连败 2 次轻度冷却 2 分钟；连败 3 次熔断 10 分钟防封号
+  if (account.consecutiveFails >= 3 && (!account.cooldownUntil || account.cooldownUntil < Date.now() + 10 * 60 * 1000)) {
+    account.cooldownUntil = Date.now() + 10 * 60 * 1000;
     account.needsAttention = true;
+  } else if (account.consecutiveFails === 2 && (!account.cooldownUntil || account.cooldownUntil < Date.now() + 2 * 60 * 1000)) {
+    account.cooldownUntil = Date.now() + 2 * 60 * 1000;
   }
   shot.retries += 1;
   shot.currentAccount = null;

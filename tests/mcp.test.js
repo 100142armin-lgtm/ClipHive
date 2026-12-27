@@ -22,7 +22,7 @@ test('MCP JSON-RPC 2.0：initialize / tools/list / tools/call 全流程', async 
 
     const qRes = await handleMcpRpc(engine, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'cliphive_list_quotas', arguments: {} } });
     const qJson = JSON.parse(qRes.result.content[0].text);
-    assert.equal(qJson.pools.length, 6); // muse / flow / vids / dreamina / dola / vidu 六大独立池
+    assert.equal(qJson.pools.length, 8); // muse / flow / vids / gemini / chatgpt / dreamina / dola / vidu 八大独立池
     assert.equal(qJson.accounts.length, 1);
     assert.equal(qJson.accounts[0].credits, 80);
 

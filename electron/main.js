@@ -7,7 +7,14 @@ const { Engine } = require('./engine');
 const { demoDriver, makeRealDriver, ffmpegConcat, buildReversePromptVideo } = require('./drivers');
 const { adapters } = require('./adapters');
 const { startApi } = require('./apiServer');
-const { PLATFORMS, byId } = require('./platforms');
+const { PLATFORMS, GOOGLE_SHARED_PLATFORMS, byId } = require('./platforms');
+const {
+  WEBRTC_LEAK_GUARD_SWITCH,
+  BLOCKED_FINGERPRINT_PERMISSIONS,
+  buildCleanChromeUserAgent,
+  sanitizeSecChUa,
+  getAccountViewportSize,
+} = require('./antiRisk');
 const llm = require('./llm');
 const { generateTotp } = require('./totp');
 const { autofillScript, overlayScript, detectLoggedInScript } = require('./loginHelper');
@@ -24,6 +31,16 @@ const teamBundle = require('./teamBundle');
 const updater = require('./updater');
 const pkg = require('../package.json');
 const { ActivityLog } = require('./activityLog');
+
+// 全 8 平台统一防风控启动参数：
+// 1) 阻断非代理 WebRTC UDP 路由，防止绑独立代理时泄露真实出口 IP
+// 2) 全局默认 User-Agent 清洗掉 Electron/ 与 ClipHive/ 标识，保持与真实 Chromium 版本一致的纯净 Chrome UA
+if (app && app.commandLine && typeof app.commandLine.appendSwitch === 'function') {
+  app.commandLine.appendSwitch(WEBRTC_LEAK_GUARD_SWITCH[0], WEBRTC_LEAK_GUARD_SWITCH[1]);
+}
+if (app && typeof app.userAgentFallback === 'string') {
+  app.userAgentFallback = buildCleanChromeUserAgent(app.userAgentFallback, process.versions.chrome);
+}
 
 // macOS 从访达/应用程序启动 GUI 时不会继承终端 PATH，自动补全 Homebrew 路径确保 ffmpeg/ffprobe 正常可用
 if (process.platform === 'darwin') {
@@ -339,16 +356,16 @@ async function extractWindowProfile(win, platform = '', hintProfile = null) {
   }
 }
 
-/** 把抓到的昵称与头像落盘，并自动同步给同邮箱的 Google Flow / Google Vids 兄弟号 */
+/** 把抓到的昵称与头像落盘，并自动同步给同邮箱的 Google Flow / Google Vids / Gemini 兄弟号 */
 function applyAccountProfile(acc, prof) {
   if (!acc || !prof || (!prof.displayName && !prof.avatar)) return;
   const patch = {};
   if (prof.displayName && !acc.displayName) patch.displayName = prof.displayName;
   if (prof.avatar) patch.avatar = prof.avatar;
   if (Object.keys(patch).length) engine.updateAccount(acc.id, patch);
-  if (['flow', 'vids'].includes(acc.platform) && acc.email) {
-    const sib = engine.state.accounts.find((x) => x.id !== acc.id && ['flow', 'vids'].includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
-    if (sib) {
+  if (GOOGLE_SHARED_PLATFORMS.includes(acc.platform) && acc.email) {
+    const sibs = engine.state.accounts.filter((x) => x.id !== acc.id && GOOGLE_SHARED_PLATFORMS.includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
+    for (const sib of sibs) {
       const sibPatch = {};
       if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
       if (prof.avatar) sibPatch.avatar = prof.avatar;
@@ -357,9 +374,9 @@ function applyAccountProfile(acc, prof) {
   }
 }
 
-/** 同一个 Google 邮箱在 Flow 和 Google Vids 两个平台池共享浏览器登录分区（登一次两边都能跑，额度账本仍独立！） */
+/** 同一个 Google 邮箱在 Flow、Google Vids、Gemini 三个平台池共享浏览器登录分区（登一次 3 边全通，额度账本仍各自独立！） */
 function partitionForAccount(acc) {
-  if (['flow', 'vids'].includes(acc.platform) && acc.email) {
+  if (GOOGLE_SHARED_PLATFORMS.includes(acc.platform) && acc.email) {
     const key = String(acc.email).trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
     return `persist:google_${key}`;
   }
@@ -372,6 +389,29 @@ async function openAccountWindow(acc, { show = true } = {}) {
   if (win && !win.isDestroyed()) { if (show) { win.show(); win.focus(); } return win; }
   const plat = byId(acc.platform);
   const ses = session.fromPartition(partitionForAccount(acc));
+  // 全 8 平台统一防风控会话加固：纯净桌面 Chrome UA + Sec-CH-UA 去 Electron 痕迹 + 拒绝硬件指纹权限探测
+  if (!ses.__cliphiveAntiRisk) {
+    ses.__cliphiveAntiRisk = true;
+    const cleanUa = buildCleanChromeUserAgent(ses.getUserAgent(), process.versions.chrome);
+    ses.setUserAgent(cleanUa);
+    try {
+      ses.setPermissionCheckHandler((_wc, perm) => !BLOCKED_FINGERPRINT_PERMISSIONS.has(String(perm || '')));
+      ses.setPermissionRequestHandler((_wc, perm, cb) => cb(!BLOCKED_FINGERPRINT_PERMISSIONS.has(String(perm || ''))));
+    } catch { /* ignore */ }
+    try {
+      ses.webRequest.onBeforeSendHeaders((details, cb) => {
+        const hdrs = details.requestHeaders || {};
+        for (const k of Object.keys(hdrs)) {
+          if (/^sec-ch-ua$/i.test(k) || /^sec-ch-ua-full-version-list$/i.test(k)) {
+            hdrs[k] = sanitizeSecChUa(hdrs[k]);
+          } else if (/^user-agent$/i.test(k) && /Electron|ClipHive/i.test(String(hdrs[k] || ''))) {
+            hdrs[k] = cleanUa;
+          }
+        }
+        cb({ requestHeaders: hdrs });
+      });
+    } catch { /* ignore */ }
+  }
   // 全局静默下载兜底：若后台队员窗口触发了未认领的多余下载（如 Flow 批次连下第2个），自动静默取消，绝不在桌面弹出 Windows「保存」框
   if (!ses.__cliphiveDlGuard) {
     ses.__cliphiveDlGuard = true;
@@ -389,8 +429,9 @@ async function openAccountWindow(acc, { show = true } = {}) {
   } else {
     await ses.setProxy({ mode: 'direct' });
   }
+  const vp = getAccountViewportSize(acc.id);
   win = new BrowserWindow({
-    width: 1120, height: 800, show,
+    width: vp.width, height: vp.height, show,
     title: `${plat.name} - ${acc.email}`,
     icon: resolveAppIconPath(),
     webPreferences: { session: ses, contextIsolation: true, sandbox: true, backgroundThrottling: false },
@@ -418,10 +459,10 @@ async function openAccountWindow(acc, { show = true } = {}) {
       if (prof.displayName && !cur.displayName) patch.displayName = prof.displayName;
       if (prof.avatar) patch.avatar = prof.avatar;
       engine.updateAccount(acc.id, patch);
-      // 若为 Google 系账号（Flow / Vids），自动同步同邮箱另一平台池的在线状态与头像昵称（共享 Google 会话）
-      if (['flow', 'vids'].includes(acc.platform) && acc.email) {
-        const sib = engine.state.accounts.find((x) => x.id !== acc.id && ['flow', 'vids'].includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
-        if (sib) {
+      // 若为 Google 系账号（Flow / Vids / Gemini），自动同步同邮箱其他所有 Google 兄弟池的在线状态与头像昵称（1 登 3 通）
+      if (GOOGLE_SHARED_PLATFORMS.includes(acc.platform) && acc.email) {
+        const sibs = engine.state.accounts.filter((x) => x.id !== acc.id && GOOGLE_SHARED_PLATFORMS.includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
+        for (const sib of sibs) {
           const sibPatch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
           if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
           if (prof.avatar) sibPatch.avatar = prof.avatar;
@@ -613,6 +654,15 @@ async function refreshAccountQuota(id) {
       activityLog && activityLog.error('account', `账号 ${acc.email} 检查额度失败`, 'LOGIN_EXPIRED');
       return { ok: false, error: '登录态失效，请重新登录' };
     }
+    if (msg === 'CAPTCHA') {
+      engine.updateAccount(id, {
+        needsAttention: true,
+        cooldownUntil: Date.now() + 30 * 60 * 1000,
+        quota: { ...(acc.quota || {}), error: '触发人机验证，已自动冷却 30 分钟护号，请点「🌐 窗口」手动验证一次', checkedAt: Date.now() },
+      });
+      activityLog && activityLog.error('account', `账号 ${acc.email} 测额度时触发人机验证，已自动停手保护冷却`, 'CAPTCHA');
+      return { ok: false, error: '触发人机验证，已自动保护冷却，请点「🌐 窗口」手动验证一次' };
+    }
     // 即使额度读取偶发失败，只要页面未掉登录，也顺手把真实头像和昵称抓回并同步给同邮箱兄弟号
     const prof = await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' }));
     applyAccountProfile(acc, prof);
@@ -752,6 +802,7 @@ function setupIpc() {
     if (next.totp !== undefined) next.totp = next.totp ? enc(next.totp) : '';
     if (next.flowModel !== undefined) next.flowModel = String(next.flowModel || '').trim().slice(0, 100);
     if (next.flowProject !== undefined) next.flowProject = String(next.flowProject || '').trim().slice(0, 300);
+    if (next.geminiAllowVideo !== undefined) next.geminiAllowVideo = Boolean(next.geminiAllowVideo);
     engine.updateAccount(id, next);
   });
   h('account:totp', (id) => {
@@ -765,16 +816,31 @@ function setupIpc() {
     accountWins.delete(id);
     engine.removeAccount(id);
   });
-  h('account:cloneGoogle', (id) => {
+  h('account:cloneGoogle', (id, wantedTarget = '') => {
     const src = engine.state.accounts.find((x) => x.id === id);
-    if (!src || !['flow', 'vids'].includes(src.platform)) throw new Error('仅支持在 Google Flow 与 Google Vids 之间共享登录态');
-    const targetPlat = src.platform === 'vids' ? 'flow' : 'vids';
-    const exists = engine.state.accounts.find((x) => x.platform === targetPlat && String(x.email || '').toLowerCase() === String(src.email || '').toLowerCase());
-    if (exists) return { ok: true, existed: true, targetPlat, id: exists.id };
-    const newId = engine.addAccount({ platform: targetPlat, email: src.email, displayName: src.displayName || '', avatar: src.avatar || '', password: src.password, totp: src.totp, proxy: src.proxy, note: src.note });
-    if (src.loggedIn) engine.updateAccount(newId, { loggedIn: true });
-    activityLog && activityLog.add('ok', 'account', `已将 Google 账号 ${src.email} 共享同步到 [${byId(targetPlat)?.name || targetPlat}] 池（免重复登录，额度独立计算）`);
-    return { ok: true, existed: false, targetPlat, id: newId };
+    if (!src || !GOOGLE_SHARED_PLATFORMS.includes(src.platform)) throw new Error('仅支持在 Google Flow / Google Vids / Gemini 之间共享登录态');
+    const targets = wantedTarget && GOOGLE_SHARED_PLATFORMS.includes(wantedTarget) && wantedTarget !== src.platform
+      ? [wantedTarget]
+      : GOOGLE_SHARED_PLATFORMS.filter((p) => p !== src.platform);
+    const created = [];
+    const existingIds = [];
+    for (const targetPlat of targets) {
+      const exists = engine.state.accounts.find((x) => x.platform === targetPlat && String(x.email || '').toLowerCase() === String(src.email || '').toLowerCase());
+      if (exists) {
+        if (src.loggedIn && !exists.loggedIn) engine.updateAccount(exists.id, { loggedIn: true });
+        existingIds.push({ platform: targetPlat, id: exists.id });
+        continue;
+      }
+      const newId = engine.addAccount({ platform: targetPlat, email: src.email, displayName: src.displayName || '', avatar: src.avatar || '', password: src.password, totp: src.totp, proxy: src.proxy, note: src.note });
+      if (src.loggedIn) engine.updateAccount(newId, { loggedIn: true });
+      created.push({ platform: targetPlat, id: newId });
+    }
+    if (created.length) {
+      const names = created.map((c) => byId(c.platform)?.name || c.platform).join('、');
+      activityLog && activityLog.add('ok', 'account', `已将 Google 账号 ${src.email} 一键打通同步到 [${names}]（1 登 3 通免重复登录，各池额度独立计算）`);
+    }
+    const first = created[0] || existingIds[0] || { platform: targets[0] || '', id: '' };
+    return { ok: true, existed: created.length === 0, created, targetPlat: first.platform, id: first.id };
   });
   h('account:login', async (id) => { const a = engine.state.accounts.find((x) => x.id === id); if (a) await openAccountWindow(a, { show: true }); });
   h('account:markLoggedIn', (id, v) => engine.updateAccount(id, { loggedIn: !!v, needsAttention: false, cooldownUntil: 0, quotaExhaustedUntil: 0, consecutiveFails: 0, lastError: '' }));
@@ -1564,31 +1630,45 @@ function setupIpc() {
     activityLog && activityLog.add('info', 'commander', `开始执行队长下达的 ${actions.length} 条指令…`);
     const results = [];
 
-    // 派单前 0 毫秒岗前体检：目标池 0 人可用时，自由调度自动秒改派到最健康备用池；硬锁/指定单平台则立刻拦截并回报原因
-    const preflightPlatform = (requested, isStrict) => {
+    // 派单前 0 毫秒岗前体检：同时校验目标池在线人数与「图/视频能力匹配」（绝不把视频单错派或自动改派给纯生图池 ChatGPT/Gemini！）
+    const poolCanDo = (poolObj, { needVideo = true, needImage = false } = {}) => {
+      if (!poolObj || !poolObj.adapterReady || poolObj.usable <= 0 || poolObj.credits <= 0) return false;
+      if (needImage && poolObj.platform === 'vids') return false;
+      if (needVideo) {
+        if (poolObj.platform === 'gemini') {
+          return engine.state.accounts.some((a) => a.platform === 'gemini' && a.enabled && a.loggedIn && a.geminiAllowVideo && (!a.cooldownUntil || a.cooldownUntil <= Date.now()) && a.credits > 0);
+        }
+        return poolObj.supportsVideo !== false;
+      }
+      return poolObj.supportsImage !== false;
+    };
+    const preflightPlatform = (requested, isStrict, capOpt = { needVideo: true, needImage: false }) => {
       const globalLock = engine.state.settings.lockedPlatform || '';
-      const target = requested || globalLock || 'muse';
+      const target = requested || globalLock || (capOpt.needVideo === false ? 'flow' : 'muse');
       if (globalLock && target !== globalLock) {
         return { ok: false, reason: `已拦截派单：老板已开启平台硬锁（仅限 [${byId(globalLock)?.name || globalLock}]），禁止向 [${byId(target)?.name || target}] 池派单！` };
       }
       const pools = engine.quotas();
       const cur = pools.find((p) => p.platform === target);
-      if (cur && cur.usable > 0 && cur.credits > 0) {
+      if (poolCanDo(cur, capOpt)) {
         return { ok: true, platform: target, redirected: false, note: '' };
       }
       if (globalLock || isStrict) {
-        return { ok: false, reason: `岗前体检拦截：指定的 [${byId(target)?.name || target}] 池当前可用 0 人（额度已满/冷却/未登录），且该任务已锁死单平台，已拒绝盲派避免白等！` };
+        const capHint = cur && cur.usable > 0 && capOpt.needVideo && cur.supportsVideo === false
+          ? `指定的 [${byId(target)?.name || target}] 池为纯生图池，无法直接执行视频任务`
+          : `指定的 [${byId(target)?.name || target}] 池当前可用 0 人（额度已满/冷却/未登录）`;
+        return { ok: false, reason: `岗前体检拦截：${capHint}，且该任务已锁死单平台，已拒绝盲派避免卡单！` };
       }
       const healthy = pools
-        .filter((p) => p.platform !== target && p.adapterReady && p.usable > 0 && p.credits > 0)
+        .filter((p) => p.platform !== target && poolCanDo(p, capOpt))
         .sort((a, b) => (b.usable - a.usable) || (b.credits - a.credits));
       if (healthy.length) {
         const best = healthy[0];
-        const note = `⚡ 岗前体检发现 [${byId(target)?.name || target}] 当前可用 0 人，已自动秒改派给满血健康池 [${best.name}]（可用 ${best.usable} 号 · 剩 ${best.credits}${best.quotaUnit || ''}）`;
+        const note = `⚡ 岗前体检发现 [${byId(target)?.name || target}] 当前不可接该阶段任务，已自动秒改派给满血健康池 [${best.name}]（可用 ${best.usable} 号 · 剩 ${best.credits}${best.quotaUnit || ''}）`;
         activityLog && activityLog.add('warn', 'dispatch', note);
         return { ok: true, platform: best.platform, redirected: true, note };
       }
-      return { ok: false, reason: `岗前体检拦截：目标池 [${byId(target)?.name || target}] 与其他所有平台池当前均无可用健康队员（额度已满/冷却/未登录），请先到「账号管理」解封或补充账号！` };
+      return { ok: false, reason: `岗前体检拦截：目标池 [${byId(target)?.name || target}] 与其他兼容平台池当前均无可用健康队员（额度已满/冷却/未登录），请先到「账号管理」解封或补充账号！` };
     };
 
     for (const act of actions) {
@@ -1722,13 +1802,18 @@ function setupIpc() {
           const globalLock = engine.state.settings.lockedPlatform || '';
           const strictPlatform = Boolean(act.strictPlatform || globalLock);
           const wantWithImage = Boolean(act.withImage || act.with_image);
-          // Google Vids 仅支持视频、不支持单生静图；当请求「先全镜生首帧图再转视频」时，自由模式下自动优先走支持免费生图的 Flow / Muse 池
+          const rawDeliveryPre = String(act.deliveryMode || act.delivery_mode || '').trim().toLowerCase();
+          const preImageOnly = rawDeliveryPre === 'image_only' || Boolean(act.imageOnly) || (!rawDeliveryPre && engine.state.settings.deliveryMode === 'image_only');
+          // Google Vids 仅支持视频、不支持单生静图；当请求「先全镜生首帧图再转视频」或纯生图时，自由模式下自动优先走支持生图的池
           let reqPlat = act.platform || globalLock || 'flow';
-          if (wantWithImage && reqPlat === 'vids' && !strictPlatform) {
-            const imgPool = engine.quotas().find((q) => ['flow', 'muse'].includes(q.platform) && q.adapterReady && q.usable > 0);
+          if ((wantWithImage || preImageOnly) && reqPlat === 'vids' && !strictPlatform) {
+            const imgPool = engine.quotas().find((q) => ['flow', 'gemini', 'chatgpt', 'muse', 'dreamina', 'vidu'].includes(q.platform) && q.adapterReady && q.usable > 0);
             if (imgPool) reqPlat = imgPool.platform;
           }
-          const pf = preflightPlatform(reqPlat, strictPlatform);
+          const pf = preflightPlatform(reqPlat, strictPlatform, {
+            needVideo: !preImageOnly && !wantWithImage,
+            needImage: wantWithImage || preImageOnly,
+          });
           if (!pf.ok) {
             activityLog && activityLog.add('warn', 'commander', pf.reason);
             results.push(`🔒 ${pf.reason}`);
@@ -1815,7 +1900,16 @@ function setupIpc() {
         } else if (act.action === 'create_jobs') {
           const globalLock = engine.state.settings.lockedPlatform || '';
           const strictPlatform = Boolean(act.strictPlatform || globalLock);
-          const pf = preflightPlatform(act.platform || globalLock || 'muse', strictPlatform);
+          const batchMediaPre = String(act.mediaType || act.media_type || act.type || act.stage || '').toLowerCase();
+          const listPre = Array.isArray(act.jobs) ? act.jobs : [];
+          const allImgJobs = listPre.length > 0 && listPre.every((j) => {
+            const m = String((j && (j.mediaType || j.media_type || j.type || j.stage)) || batchMediaPre || '').toLowerCase();
+            return m === 'image' || m === 'img' || m === 'picture' || m === 'photo' || Boolean(j && j.imageOnly);
+          });
+          const pf = preflightPlatform(act.platform || globalLock || (allImgJobs ? 'flow' : 'muse'), strictPlatform, {
+            needVideo: !allImgJobs,
+            needImage: allImgJobs,
+          });
           if (!pf.ok) {
             activityLog && activityLog.add('warn', 'commander', pf.reason);
             results.push(`🔒 ${pf.reason}`);
@@ -2194,6 +2288,10 @@ if (!gotLock) {
     });
     if (contents.getType() === 'webview') {
       const ses = contents.session;
+      if (ses && !ses.__cliphiveWebviewUa) {
+        ses.__cliphiveWebviewUa = true;
+        ses.setUserAgent(buildCleanChromeUserAgent(ses.getUserAgent(), process.versions.chrome));
+      }
       if (ses && engine && engine.state.settings.allowSystemNetwork !== false) {
         ses.setProxy({ mode: 'system' }).catch(() => {});
       }

@@ -4,7 +4,7 @@ const { byId } = require('../electron/platforms');
 const { adapters } = require('../electron/adapters');
 const vidu = require('../electron/adapters/vidu');
 
-test('Vidu 平台池已正式就绪并挂载真实适配器（全部 6 大平台零待联调）', () => {
+test('Vidu 平台池已正式就绪并挂载真实适配器（全部 8 大平台零待联调）', () => {
   const p = byId('vidu');
   assert.ok(p);
   assert.equal(p.adapterReady, true);

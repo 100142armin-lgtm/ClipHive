@@ -100,16 +100,20 @@ test('触发额度上限进入 6 小时休眠，连续失败 3 次自动熔断 5
   assert.ok(st.accounts[0].quotaExhaustedUntil > Date.now() + 5 * 60 * 60 * 1000);
   assert.ok(st.accounts[0].cooldownUntil >= st.accounts[0].quotaExhaustedUntil);
 
-  // a2 连续失败 3 次 -> 自动 5 分钟熔断冷却
+  // a2 渐进式风控退避：连续失败 2 次轻度冷却 2 分钟；冷却过后第 3 次仍失败 -> 10 分钟熔断冷却
   for (let i = 0; i < 3; i++) {
     p.shots[0].status = 'queued';
     p.shots[0].retries = 0;
+    if (i === 2) {
+      assert.ok(st.accounts[1].cooldownUntil > Date.now() + 90 * 1000, '连败 2 次应触发 2 分钟轻度退避');
+      st.accounts[1].cooldownUntil = 0; // 模拟 2 分钟轻度冷却期满后再次派单
+    }
     const [j] = S.dispatch(st);
     assert.equal(j.account.id, 'a2');
     S.complete(st, j, { ok: false, code: 'ERROR', message: 'timeout' });
   }
   assert.equal(st.accounts[1].consecutiveFails, 3);
-  assert.ok(st.accounts[1].cooldownUntil > Date.now() + 90 * 1000);
+  assert.ok(st.accounts[1].cooldownUntil > Date.now() + 9 * 60 * 1000);
   assert.equal(S.qcAccount(st.accounts[1], 5).ok, false);
 
   // reapStuck 超过最大重试次数后转为 failed，绝不无限死循环
