@@ -159,10 +159,10 @@ async function installPrivateFfmpeg(dataDir = runtimeDataDir, fetchFn = fetch, {
   return inflightInstall;
 }
 
-async function ensureFfmpeg(dataDir = runtimeDataDir, fetchFn = fetch) {
+async function ensureFfmpeg(dataDir = runtimeDataDir, fetchFn = fetch, opts = {}) {
   const f = findFfmpeg(dataDir);
   if (f.path) return f.path;
-  const r = await installPrivateFfmpeg(dataDir, fetchFn);
+  const r = await installPrivateFfmpeg(dataDir, fetchFn, opts);
   return r.path;
 }
 

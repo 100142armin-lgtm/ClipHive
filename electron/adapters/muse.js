@@ -2,6 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { MuseWebPage } = require('./museWebPage');
+const ffmpegMgr = require('../ffmpegManager');
+const { assertSafePublicHttpUrl } = require('../socialExtractor');
 
 // Muse (https://muse.ai) 真实网页适配器
 // 选择器与用量解析参考开源项目 new-muse / muse2api (MIT License)
@@ -50,24 +52,35 @@ function isLikelyMascotVideo(meta) {
   return isSquare && (meta.duration <= 5.5 || maxDim <= 320);
 }
 
-/** 用 ffprobe 检测已下载视频的真实宽高与时长 */
-function probeVideoMeta(file, ffprobeBin = 'ffprobe') {
+/** 用 ffprobe / 内置 ffmpeg 探测已下载视频的真实宽高与时长（零黑框，无系统 ffprobe 时自动回退内置 ffmpeg） */
+function probeVideoMeta(file, ffprobeBin = '') {
+  const probeViaFfmpeg = () => new Promise((resolve) => {
+    try {
+      const p = spawn(ffmpegMgr.getFfmpegBin(), ['-hide_banner', '-i', file], { windowsHide: true });
+      let err = '';
+      p.stderr.on('data', (c) => { if (err.length < 16000) err += c; });
+      p.on('error', () => resolve(null));
+      p.on('close', () => resolve(ffmpegMgr.parseFfmpegProbeStderr(err)));
+    } catch { resolve(null); }
+  });
+  const exe = ffprobeBin || ffmpegMgr.getFfprobeBin();
+  if (!exe) return probeViaFfmpeg();
   return new Promise((resolve) => {
     try {
-      const p = spawn(ffprobeBin, ['-v', 'error', '-show_entries', 'stream=width,height,codec_type:format=duration', '-of', 'json', file]);
+      const p = spawn(exe, ['-v', 'error', '-show_entries', 'stream=width,height,codec_type:format=duration', '-of', 'json', file], { windowsHide: true });
       let out = '';
       p.stdout.on('data', (c) => (out += c));
-      p.on('error', () => resolve(null));
+      p.on('error', () => probeViaFfmpeg().then(resolve));
       p.on('close', (code) => {
-        if (code !== 0) return resolve(null);
+        if (code !== 0) return probeViaFfmpeg().then(resolve);
         try {
           const j = JSON.parse(out);
           const v = (j.streams || []).find((s) => s.codec_type === 'video' && s.width > 0 && s.height > 0);
           const dur = Number(j.format && j.format.duration) || 0;
           resolve(v ? { width: v.width, height: v.height, duration: dur } : null);
-        } catch { resolve(null); }
+        } catch { probeViaFfmpeg().then(resolve); }
       });
-    } catch { resolve(null); }
+    } catch { probeViaFfmpeg().then(resolve); }
   });
 }
 
@@ -303,19 +316,24 @@ async function readQuota(win) {
 }
 
 async function downloadFromPage(page, url, destFile) {
+  const cleanUrl = String(url || '').trim();
+  if (!/^blob:/i.test(cleanUrl)) assertSafePublicHttpUrl(cleanUrl);
   const res = await page.eval(`(async (u) => {
     const c = new AbortController();
     const tm = setTimeout(() => c.abort(), 180000);
     try {
-      const r = await fetch(u, { signal: c.signal });
+      const r = await fetch(u, { signal: c.signal, credentials: 'include' });
       if (!r.ok) return { ok: false, err: 'HTTP ' + r.status };
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      if (/text\\/|html|json|xml/.test(ct)) return { ok: false, err: 'invalid content-type ' + ct };
       const b = await r.blob();
+      if (b.size > 150 * 1024 * 1024) return { ok: false, err: 'file too large' };
       const a = new Uint8Array(await b.arrayBuffer());
       let s = '';
       for (let i = 0; i < a.length; i += 65536) s += String.fromCharCode.apply(null, a.subarray(i, i + 65536));
       return { ok: true, mime: b.type || '', size: b.size, b64: btoa(s) };
     } catch (e) { return { ok: false, err: String(e) }; } finally { clearTimeout(tm); }
-  })(${JSON.stringify(url)})`, 185000);
+  })(${JSON.stringify(cleanUrl)})`, 185000);
   if (!res || !res.ok || !res.b64) throw new Error((res && res.err) || '下载媒体失败');
   fs.mkdirSync(path.dirname(destFile), { recursive: true });
   fs.writeFileSync(destFile, Buffer.from(res.b64, 'base64'));
@@ -527,7 +545,9 @@ async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:1
     if (target && target.src) {
       markStep('5/5 正在下载成片');
       const ext = stage === 'video' ? '.mp4' : '.png';
-      const outFile = path.join(dataDir, 'assets', `${shot.id}_${stage}_${Date.now()}${ext}`);
+      const safeId = String(shot.id || 'shot').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeStage = String(stage || 'video').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const outFile = path.join(dataDir, 'assets', `${safeId}_${safeStage}_${Date.now()}${ext}`);
       await downloadFromPage(page, target.src, outFile);
       // 关键防线：下载后立刻用 ffprobe 校验，若是 Muse 4秒方形头像动画，拉黑该链接并继续等待真实视频，绝不提前结束！
       if (stage === 'video') {

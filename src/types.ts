@@ -114,7 +114,7 @@ declare global {
       logsAdd(level: LogEntry['level'], cat: LogEntry['cat'], text: string, detail?: string): Promise<LogEntry | null>;
       logsOpenDir(): Promise<string>;
       reveal(p: string): Promise<void>; openUrl(url: string): Promise<void>; apiInfo(): Promise<{ url: string; mcpUrl: string; token: string; pairCode: string }>;
-      appInfo(): Promise<{ version: string; repo: string; isPackaged: boolean; lastUpdate: UpdateInfo | null; downloadedFile: string }>;
+      appInfo(): Promise<{ version: string; repo: string; isPackaged: boolean; runningUnderRosetta?: boolean; effectiveArch?: string; lastUpdate: UpdateInfo | null; downloadedFile: string }>;
       checkUpdate(customRepo?: string): Promise<UpdateInfo>;
       downloadUpdate(opt?: { downloadUrl?: string; assetName?: string; version?: string }): Promise<{ ok: boolean; file: string; bytes: number }>;
       installUpdate(filePath?: string): Promise<{ ok: boolean }>;

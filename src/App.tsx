@@ -20,6 +20,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('commander');
   const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string } | null>(null);
   const [appVer, setAppVer] = useState('1.0.0');
+  const [rosettaWarn, setRosettaWarn] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateProg, setUpdateProg] = useState<UpdateProgress | null>(null);
   const [downloadedFile, setDownloadedFile] = useState('');
@@ -59,6 +60,7 @@ export default function App() {
     window.hive.platforms().then(setPlats);
     window.hive.appInfo().then((info) => {
       if (info?.version) setAppVer(info.version);
+      if (info?.runningUnderRosetta) setRosettaWarn(true);
       if (info?.lastUpdate) setUpdateInfo(info.lastUpdate);
       if (info?.downloadedFile) setDownloadedFile(info.downloadedFile);
     }).catch(() => {});
@@ -126,6 +128,16 @@ export default function App() {
         <div className="brand"><ClipHiveLogo size={32} />ClipHive <small>影巢 v{appVer}</small></div>
         <i className="top-divider" />
         {s.settings.mode === 'demo' ? <span className="tag t-review">演示模式</span> : <span className="tag t-approved">真实网页</span>}
+        {rosettaWarn && (
+          <button
+            className="tag t-review"
+            style={{ cursor: 'pointer', border: 0 }}
+            title="当前在 M 系列芯片 Mac 上运行了 Intel x64 转译版，可能导致网页输入偏卡；点此立即拉取原生 arm64 高速版"
+            onClick={handleQuickCheckUpdate}
+          >
+            ⚠ 当前为 Intel 转译版 · 点此换装 M 芯片原生版
+          </button>
+        )}
         {s.settings.lockedPlatform && (
           <span className="tag t-running" title="已开启平台硬锁，仅允许该平台池工作">
             🔒 仅限 {plats.find((p) => p.id === s.settings.lockedPlatform)?.name || s.settings.lockedPlatform}

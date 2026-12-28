@@ -57,6 +57,10 @@ test('pickInstallerAsset 在 macOS 自动区分 Apple Silicon (arm64) 与 Intel 
   ];
   assert.equal(U.pickInstallerAsset(assets, 'darwin', 'arm64').name, 'ClipHive-1.0.0-mac-arm64.dmg');
   assert.equal(U.pickInstallerAsset(assets, 'darwin', 'x64').name, 'ClipHive-1.0.0-mac-x64.dmg');
+  // Apple Silicon (M1–M4) 误装 Intel x64 版（Rosetta 2 转译运行）时，一键更新自动纠偏切回 arm64 原生包
+  assert.equal(U.pickInstallerAsset(assets, 'darwin', 'x64', true).name, 'ClipHive-1.0.0-mac-arm64.dmg');
+  assert.equal(U.resolveEffectiveArch('darwin', 'x64', true), 'arm64');
+  assert.equal(U.resolveEffectiveArch('win32', 'x64', false), 'x64');
 });
 
 test('checkForUpdate 在仓库尚未发布任何 Release (404) 时优雅提示已是最新', async () => {

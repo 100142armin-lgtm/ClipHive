@@ -31,8 +31,15 @@ function normalizeRepo(input) {
   return DEFAULT_REPO;
 }
 
+/** 解析实际目标架构：若在 Apple Silicon (M1–M4) 上误装了 Intel x64 版（经 Rosetta 2 转译运行），自动纠正为 arm64 原生架构 */
+function resolveEffectiveArch(platform = process.platform, arch = process.arch, runningUnderARM64Translation = false) {
+  if (platform === 'darwin' && (arch === 'arm64' || runningUnderARM64Translation)) return 'arm64';
+  return arch;
+}
+
 /** 从 GitHub Release assets 中挑选最适合当前平台与芯片架构的安装包（Windows 优先 Setup .exe；macOS 自动区分 Apple Silicon arm64 与 Intel x64） */
-function pickInstallerAsset(assets = [], platform = process.platform, arch = process.arch) {
+function pickInstallerAsset(assets = [], platform = process.platform, arch = process.arch, runningUnderARM64Translation = false) {
+  const effectiveArch = resolveEffectiveArch(platform, arch, runningUnderARM64Translation);
   const list = Array.isArray(assets) ? assets.filter((a) => a && a.browser_download_url && a.name) : [];
   if (platform === 'win32') {
     return (
@@ -45,7 +52,7 @@ function pickInstallerAsset(assets = [], platform = process.platform, arch = pro
   if (platform === 'darwin') {
     const dmgs = list.filter((a) => /\.dmg$/i.test(a.name));
     if (dmgs.length) {
-      if (arch === 'arm64') {
+      if (effectiveArch === 'arm64') {
         return dmgs.find((a) => /arm64|universal/i.test(a.name)) || dmgs[0];
       }
       return dmgs.find((a) => /x64|intel|universal/i.test(a.name)) || dmgs.find((a) => !/arm64/i.test(a.name)) || dmgs[0];
@@ -58,7 +65,7 @@ function pickInstallerAsset(assets = [], platform = process.platform, arch = pro
 /**
  * 检查 GitHub Releases 最新版本（自动走系统代理/梯子，零外部依赖，绝不因未签名崩溃）
  */
-async function checkForUpdate({ currentVersion = '0.1.0', repo = DEFAULT_REPO, platform = process.platform, arch = process.arch, fetchFn = fetch } = {}) {
+async function checkForUpdate({ currentVersion = '0.1.0', repo = DEFAULT_REPO, platform = process.platform, arch = process.arch, runningUnderARM64Translation = false, fetchFn = fetch } = {}) {
   const cleanRepo = normalizeRepo(repo);
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -94,7 +101,7 @@ async function checkForUpdate({ currentVersion = '0.1.0', repo = DEFAULT_REPO, p
 
   const latestVersion = normalizeVersion(release.tag_name || release.name || currentVersion);
   const hasUpdate = compareVersions(latestVersion, currentVersion) > 0;
-  const asset = pickInstallerAsset(release.assets, platform, arch);
+  const asset = pickInstallerAsset(release.assets, platform, arch, runningUnderARM64Translation);
 
   return {
     ok: true,
@@ -209,6 +216,7 @@ module.exports = {
   normalizeVersion,
   compareVersions,
   normalizeRepo,
+  resolveEffectiveArch,
   pickInstallerAsset,
   checkForUpdate,
   downloadUpdate,

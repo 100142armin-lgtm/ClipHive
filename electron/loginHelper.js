@@ -1,12 +1,33 @@
 // 注入到账号登录窗口的辅助脚本（纯 DOM API 创建，兼容 Google Trusted Types CSP；只填表，不绕过任何验证）
 
+/** 打字守卫：只在页面内安装 1 次轻量 keydown/compositionstart 监听，记录用户最近一次真实按键时间；
+ *  自动填表 / 登录探测在用户打字或输入法组词期间一律退让，绝不抢焦点、不重排页面（修复 Mac M 系列「打字卡顿、字符延迟成串蹦出」） */
+const TYPING_GUARD_SNIPPET = `
+    const __hw=(typeof globalThis!=='undefined'?globalThis:window);
+    if(typeof __hw.addEventListener==='function'&&!__hw.__hiveTypingGuard){
+      __hw.__hiveTypingGuard=true;
+      __hw.__hiveLastKey=0;
+      const mark=(ev)=>{if(ev&&ev.isTrusted===false)return;__hw.__hiveLastKey=Date.now();};
+      __hw.addEventListener('keydown',mark,true);
+      __hw.addEventListener('compositionstart',mark,true);
+      __hw.addEventListener('compositionupdate',mark,true);
+      __hw.addEventListener('input',mark,true);
+    }
+    const __hiveTyping=()=>Date.now()-(__hw.__hiveLastKey||0)<3000;`;
+
 function autofillScript({ email, password, totpCode, remainSec, force = false }) {
   return `(()=>{
-    const bar=document.getElementById('__hive_bar');
+    ${TYPING_GUARD_SNIPPET}
     const live=document.getElementById('__hive_totp_val');
     if(live&&${JSON.stringify(totpCode || '')}){
       live.textContent=${JSON.stringify(totpCode || '')}+' ('+${JSON.stringify(remainSec || 0)}+'s)';
     }
+    // 用户正在打字 / 输入法组词 / 光标正停在用户自己填过字的输入框内时，本轮完全退让（强制重填或本脚本刚自动填的框除外）
+    const ae=document.activeElement;
+    const aeIsText=ae&&(ae.tagName==='TEXTAREA'||ae.isContentEditable||(ae.tagName==='INPUT'&&!['checkbox','radio','button','submit','hidden'].includes(ae.type)));
+    const aeUserTyped=aeIsText&&(!ae.dataset||ae.dataset.hiveFilled!=='1')&&(ae.value||ae.textContent||'').length>0;
+    if(!${JSON.stringify(!!force)}&&(__hiveTyping()||aeUserTyped))return;
+    const bar=document.getElementById('__hive_bar');
     const vis=(el)=>el&&(!bar||!bar.contains(el))&&el.offsetParent!==null&&!el.disabled&&!el.readOnly;
     const set=(el,v)=>{
       if(!v)return false;
@@ -21,21 +42,20 @@ function autofillScript({ email, password, totpCode, remainSec, force = false })
     const msg=(t)=>{const m=document.getElementById('__hive_msg');if(m)m.textContent=t;};
     const force=${JSON.stringify(!!force)};
 
+    let filledAny=false;
+    const e=[...document.querySelectorAll('input[type=email],input[name=email],input[name=identifier],input#identifierId,input[autocomplete=username]')].find(vis);
+    if(e&&(force||(!e.value&&!e.dataset.hiveFilled))){
+      if(set(e,${JSON.stringify(email || '')})){msg('✅ 已自动填入账号，请点页面「下一步」');filledAny=true;}
+    }
+
     const p=[...document.querySelectorAll('input[type=password],input[name=Passwd]')].find(vis);
     if(p&&(force||(!p.value&&!p.dataset.hiveFilled))){
-      if(set(p,${JSON.stringify(password || '')}))msg('✅ 已自动填入密码，请点页面「下一步/登录」');
-      return;
+      if(set(p,${JSON.stringify(password || '')})){msg(filledAny?'✅ 已自动填入账号与密码，请点页面「登录」':'✅ 已自动填入密码，请点页面「下一步/登录」');return;}
     }
 
     const otp=[...document.querySelectorAll('input[name=totpPin],input#totpPin,input[name=idvPin],input#idvPin,input[autocomplete="one-time-code"],input[name*="otp" i],input[id*="otp" i]')].find(vis);
     if(otp&&${JSON.stringify(totpCode || '')}&&(force||(!otp.value&&!otp.dataset.hiveFilled))){
       if(set(otp,${JSON.stringify(totpCode || '')}))msg('✅ 已自动填入 6 位二步验证码，请点「下一步」');
-      return;
-    }
-
-    const e=[...document.querySelectorAll('input[type=email],input[name=email],input[name=identifier],input#identifierId,input[autocomplete=username]')].find(vis);
-    if(e&&(force||(!e.value&&!e.dataset.hiveFilled))){
-      if(set(e,${JSON.stringify(email || '')}))msg('✅ 已自动填入账号，请点页面「下一步」');
     }
   })()`;
 }
@@ -124,9 +144,13 @@ function overlayScript({ platformName, email = '', hasTotp = false, hasPassword 
 }
 
 /** 在账号登录窗口内纯只读检测是否已完成登录（供轮询自动识别 + 关窗前最后一次兜底检测，零点击零干扰） */
-function detectLoggedInScript(platform = '') {
+function detectLoggedInScript(platform = '', opts = {}) {
+  const ignoreTyping = !!(opts && opts.ignoreTyping);
   return `((plat) => {
     try {
+      ${TYPING_GUARD_SNIPPET}
+      // 用户正在打字时直接跳过本轮探测（不遍历 DOM、不触发布局重排；关窗兜底检测除外）
+      if (${ignoreTyping ? 'false' : 'true'} && __hiveTyping()) return { loggedIn: false, reason: 'typing' };
       const href = String(location.href || '');
       const host = String(location.hostname || '').toLowerCase();
       const pathname = String(location.pathname || '').toLowerCase();
@@ -247,4 +271,4 @@ function detectLoggedInScript(platform = '') {
   })(${JSON.stringify(String(platform || ''))})`;
 }
 
-module.exports = { autofillScript, overlayScript, detectLoggedInScript };
+module.exports = { autofillScript, overlayScript, detectLoggedInScript, TYPING_GUARD_SNIPPET };

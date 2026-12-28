@@ -1374,7 +1374,9 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
     if ((snap.ready || readyBySniffer) && (stage !== 'video' || Date.now() - submitAt >= 12000)) {
       markStep('6/6 正在下载成片');
       const ext = stage === 'video' ? '.mp4' : '.png';
-      const outFile = path.join(dataDir, 'assets', `${shot.id}_${stage}_${Date.now()}${ext}`);
+      const safeId = String(shot.id || 'shot').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeStage = String(stage || 'video').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const outFile = path.join(dataDir, 'assets', `${safeId}_${safeStage}_${Date.now()}${ext}`);
       let uiErr = null;
       if (snap.ready) {
         try {

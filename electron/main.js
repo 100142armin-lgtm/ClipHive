@@ -42,6 +42,10 @@ if (app && typeof app.userAgentFallback === 'string') {
   app.userAgentFallback = buildCleanChromeUserAgent(app.userAgentFallback, process.versions.chrome);
 }
 
+/** 识别实际硬件架构：若在 Apple Silicon (M1–M4) 上误装了 Intel x64 版（通过 Rosetta 2 转译运行），自动返回 arm64 供一键更新无缝切换为原生高速版 */
+const isRunningUnderRosetta = () => Boolean(process.platform === 'darwin' && app && app.runningUnderARM64Translation);
+const getEffectiveArch = () => updater.resolveEffectiveArch(process.platform, process.arch, isRunningUnderRosetta());
+
 // macOS 从访达/应用程序启动 GUI 时不会继承终端 PATH，自动补全 Homebrew 路径确保 ffmpeg/ffprobe 正常可用
 if (process.platform === 'darwin') {
   const extra = ['/opt/homebrew/bin', '/usr/local/bin'];
@@ -443,6 +447,9 @@ async function openAccountWindow(acc, { show = true } = {}) {
   let autoDetectStreak = 0;
   let lastAutoProbeAt = 0;
   let pendingQuotaAfterHide = false;
+  let lastOverlayLoggedIn = null;
+  let lastOverlaySentAt = 0;
+  let injectBusy = false;
 
   const completeAccountLogin = async ({ hideWindow = false, refreshQuotaNow = false, source = 'manual' } = {}) => {
     if (loginCompleting) {
@@ -506,33 +513,52 @@ async function openAccountWindow(acc, { show = true } = {}) {
     if (!win || win.isDestroyed()) return;
     const full = engine.state.accounts.find((a) => a.id === acc.id);
     if (!full) return;
+    // 后台隐藏窗口（队员正在干活 / 额度检测）完全不注入任何登录辅助脚本，彻底零开销
+    const visible = win.isVisible();
+    if (!visible) return;
+    // 上一轮脚本还没返回时不叠加，防止主线程积压；全部返回后立即释放，不误丢 SPA 快速跳转事件
+    if (injectBusy && !force) return;
+    injectBusy = true;
+    const safetyUnlock = setTimeout(() => { injectBusy = false; }, 2500);
+    const tasks = [];
     const pwd = dec(full.password);
     const totp = full.totp ? generateTotp(dec(full.totp)) : null;
-    const visible = win.isVisible();
-    // 只要窗口当前可见，就持续守护左下角浮窗（SPA 跳转/React 水合重建 DOM 后自动补挂，绝不消失！）
-    if (visible) {
-      win.webContents.executeJavaScript(overlayScript({
+    // 左下角浮窗：仅在「浮窗被网页重建丢失」或「登录状态发生变化」时才重新注入；平时只发一条 1 行轻量探针
+    const needOverlayFull = lastOverlayLoggedIn !== !!full.loggedIn || Date.now() - lastOverlaySentAt > 8000;
+    const sendOverlay = () => {
+      if (!win || win.isDestroyed()) return Promise.resolve();
+      lastOverlayLoggedIn = !!full.loggedIn;
+      lastOverlaySentAt = Date.now();
+      return win.webContents.executeJavaScript(overlayScript({
         platformName: plat.name,
         email: full.email || '',
         hasTotp: !!totp,
         hasPassword: !!pwd,
         loggedIn: !!full.loggedIn,
       })).catch(() => {});
+    };
+    if (needOverlayFull) {
+      tasks.push(sendOverlay());
+    } else {
+      tasks.push(win.webContents.executeJavaScript(`!!document.getElementById('__hive_bar')`).then((has) => {
+        if (!has && win && !win.isDestroyed()) return sendOverlay();
+      }).catch(() => {}));
     }
-    // 仅在账号确实保存了密码或 2FA 密钥时才自动填表；默认免存密码模式下，仅在输入框空白时友好帮填一次邮箱，绝不干扰用户手动输入
+    // 仅在账号确实保存了密码或 2FA 密钥时才自动填表；默认免存密码模式下，仅在输入框空白时友好帮填一次邮箱，绝不干扰用户手动输入（脚本内置打字守卫，用户打字/组词时自动退让）
     if ((!full.loggedIn || force || totp) && (pwd || totp || full.email)) {
-      win.webContents.executeJavaScript(autofillScript({
+      tasks.push(win.webContents.executeJavaScript(autofillScript({
         email: full.email,
         password: pwd,
         totpCode: totp ? totp.code : '',
         remainSec: totp ? totp.remainSec : 0,
         force,
-      })).catch(() => {});
+      })).catch(() => {}));
     }
-    // 未登录状态下自动轮询检测是否已完成登录（连续 2 次确认即自动上线 + 抓头像，免手动点绿按钮！）
-    if (!full.loggedIn && visible && !loginCompleting && Date.now() - lastAutoProbeAt >= 1800) {
+    // 未登录状态下低频（≥3 秒）自动轮询检测是否已完成登录（连续 2 次确认即自动上线 + 抓头像；用户打字时探针自动跳过）
+    if (!full.loggedIn && !loginCompleting && Date.now() - lastAutoProbeAt >= 3000) {
       lastAutoProbeAt = Date.now();
-      win.webContents.executeJavaScript(detectLoggedInScript(acc.platform)).then((det) => {
+      tasks.push(win.webContents.executeJavaScript(detectLoggedInScript(acc.platform)).then((det) => {
+        if (det && det.reason === 'typing') return;
         if (det && det.loggedIn) {
           autoDetectStreak++;
           if (autoDetectStreak >= 2) {
@@ -542,8 +568,12 @@ async function openAccountWindow(acc, { show = true } = {}) {
         } else {
           autoDetectStreak = 0;
         }
-      }).catch(() => {});
+      }).catch(() => {}));
     }
+    Promise.allSettled(tasks).finally(() => {
+      clearTimeout(safetyUnlock);
+      injectBusy = false;
+    });
   };
 
   // 必须在 loadURL 之前绑定事件，并配合 1 秒轮询兼容 Google 等单页分步登录（邮箱 → 密码 → 2FA）
@@ -564,7 +594,8 @@ async function openAccountWindow(acc, { show = true } = {}) {
     }
   });
 
-  const iv = setInterval(() => runInject(false), 1000);
+  // 低频守护（2.5 秒一次，且仅可见窗口才真正执行；原为 1 秒/次，是 Mac M 系列打字卡顿的主因之一）
+  const iv = setInterval(() => runInject(false), 2500);
   // 防误杀保护：点队员窗口右上角 × 时自动隐藏回后台，并顺手兜底检测一次是否刚登录完成！
   win.on('close', (e) => {
     if (mainWin && !mainWin.isDestroyed()) {
@@ -572,7 +603,7 @@ async function openAccountWindow(acc, { show = true } = {}) {
       const cur = engine.state.accounts.find((a) => a.id === acc.id);
       win.hide();
       if (cur && !cur.loggedIn && !loginCompleting && !win.isDestroyed()) {
-        win.webContents.executeJavaScript(detectLoggedInScript(acc.platform)).then((det) => {
+        win.webContents.executeJavaScript(detectLoggedInScript(acc.platform, { ignoreTyping: true })).then((det) => {
           if (det && det.loggedIn) {
             completeAccountLogin({ hideWindow: false, refreshQuotaNow: true, source: 'close' }).catch(() => {});
           }
@@ -2202,6 +2233,8 @@ function setupIpc() {
     version: pkg.version || '1.0.0',
     repo: getUpdateRepo(),
     isPackaged: !!app.isPackaged,
+    runningUnderRosetta: isRunningUnderRosetta(),
+    effectiveArch: getEffectiveArch(),
     lastUpdate: lastUpdateInfo,
     downloadedFile: downloadedUpdateFile && fs.existsSync(downloadedUpdateFile) ? downloadedUpdateFile : '',
   }));
@@ -2210,6 +2243,8 @@ function setupIpc() {
     const res = await updater.checkForUpdate({
       currentVersion: pkg.version || '1.0.0',
       repo,
+      arch: getEffectiveArch(),
+      runningUnderARM64Translation: isRunningUnderRosetta(),
       fetchFn: appFetch,
     });
     lastUpdateInfo = res;
@@ -2501,7 +2536,7 @@ if (!gotLock) {
     });
 
     realDriver = makeRealDriver(adapters, openAccountWindow, {
-      ensureFfmpegFn: () => ffmpegMgr.ensureFfmpeg(dataDir, appFetch),
+      ensureFfmpegFn: () => ffmpegMgr.ensureFfmpeg(dataDir, appFetch, { arch: getEffectiveArch() }),
       alignSubtitlesFn: async ({ audioFile, text, duration }) => {
         const c = engine.state.settings.llm;
         if (!c || !c.key) return null;
@@ -2522,6 +2557,9 @@ if (!gotLock) {
     setupIpc();
     createMainWindow();
     activityLog.add('ok', 'system', `ClipHive 影巢 v${pkg.version || '1.0.0'} 已启动（当前为${engine.state.settings.mode === 'real' ? '真实网页模式' : '演示模式'}，已载入 ${engine.state.accounts.length} 个队员账号、${engine.state.projects.length} 个项目${engine.paused ? '；检测到上次未完成任务，已默认暂停派单，点顶部「▶ 继续开工」即可恢复' : ''}）`);
+    if (isRunningUnderRosetta()) {
+      activityLog.add('warn', 'system', '⚠️ 检测到当前在 Apple Silicon (M 系列芯片) 上运行了 Intel x64 版本（经 Rosetta 2 转译会导致登录打字偏卡）。点顶部「检查更新 / 一键更新」将自动为你下载原生 arm64 高速版！');
+    }
     // 启动 3 秒后静默热更新云端抗改版规则 selectors.json（仅 ~2KB，免重装软件即可响应平台改版）
     setTimeout(() => {
       const repo = updater.normalizeRepo(engine.state.settings.updateRepo || pkg.updateRepo || updater.DEFAULT_REPO);
@@ -2531,7 +2569,7 @@ if (!gotLock) {
     setTimeout(() => {
       if (!ffmpegMgr.findFfmpeg(dataDir).path) {
         activityLog && activityLog.add('info', 'system', '检测到本机尚未安装 FFmpeg，正在后台静默配置内置视频处理引擎（仅首次需要，不影响当前操作）…');
-        ffmpegMgr.installPrivateFfmpeg(dataDir, appFetch)
+        ffmpegMgr.installPrivateFfmpeg(dataDir, appFetch, { arch: getEffectiveArch() })
           .then((r) => {
             if (r && !r.alreadyInstalled) {
               activityLog && activityLog.add('ok', 'system', `✅ 内置视频处理引擎 FFmpeg 已自动就绪（${r.sizeMB} MB），多镜头拼片、尾帧续写与爆款反推已全部激活`);
@@ -2545,7 +2583,13 @@ if (!gotLock) {
     // 启动 6 秒后在后台静默检查一次软件更新（有新版则在顶部亮起「一键更新」胶囊，无新版零打扰）
     setTimeout(() => {
       const repo = updater.normalizeRepo(engine.state.settings.updateRepo || pkg.updateRepo || updater.DEFAULT_REPO);
-      updater.checkForUpdate({ currentVersion: pkg.version || '1.0.0', repo, fetchFn: appFetch })
+      updater.checkForUpdate({
+        currentVersion: pkg.version || '1.0.0',
+        repo,
+        arch: getEffectiveArch(),
+        runningUnderARM64Translation: isRunningUnderRosetta(),
+        fetchFn: appFetch,
+      })
         .then((res) => {
           lastUpdateInfo = res;
           if (res.hasUpdate && mainWin && !mainWin.isDestroyed()) {

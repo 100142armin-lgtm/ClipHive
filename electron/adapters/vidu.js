@@ -450,7 +450,9 @@ async function generate({ win, stage, shot, dataDir, aspectRatio = '9:16', onSte
     if (snap.foundUrl && (stage !== 'video' || Date.now() - submitAt >= 12000)) {
       markStep('6/6 正在下载 Vidu 高清成品');
       const ext = stage === 'video' ? '.mp4' : '.png';
-      const outFile = path.join(dataDir, 'assets', `${shot.id}_${stage}_${Date.now()}${ext}`);
+      const safeId = String(shot.id || 'shot').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeStage = String(stage || 'video').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const outFile = path.join(dataDir, 'assets', `${safeId}_${safeStage}_${Date.now()}${ext}`);
       try {
         const saved = await downloadFromPage(page, snap.foundUrl, outFile, stage === 'video' ? 20000 : 5000);
         return { ok: true, file: saved };
