@@ -44,7 +44,7 @@ const PLATFORMS = [
     imageCost: 0,
     oauthOnly: true,
     adapterReady: true,
-    supportsImage: true,
+    supportsImage: false,
     supportsVideo: true,
     quotaUnit: '秒',
   },

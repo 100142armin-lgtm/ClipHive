@@ -4,7 +4,7 @@ const call = (n) => (...a) => ipcRenderer.invoke(n, ...a);
 contextBridge.exposeInMainWorld('hive', {
   quitApp: call('app:quit'), state: call('state'), platforms: call('platforms'), motionPresets: call('motion:list'), saveCustomMotionPresets: call('motion:saveCustom'), setPaused: call('engine:setPaused'),
   addAccount: call('account:add'), addAccountsBulk: call('account:addBulk'), updateAccount: call('account:update'), removeAccount: call('account:remove'), cloneGoogleAccount: call('account:cloneGoogle'),
-  loginAccount: call('account:login'), markLoggedIn: call('account:markLoggedIn'), clearCooldown: call('account:clearCooldown'), workerScreenshot: call('worker:screenshot'), getTotp: call('account:totp'),
+  loginAccount: call('account:login'), finishAccountLogin: call('account:finishLogin'), clearAccountCache: call('account:clearCache'), browserEngineInfo: call('browser:engineInfo'), markLoggedIn: call('account:markLoggedIn'), clearCooldown: call('account:clearCooldown'), workerScreenshot: call('worker:screenshot'), getTotp: call('account:totp'),
   checkQuota: call('account:checkQuota'), checkAllQuotas: call('account:checkAllQuotas'), refreshPairCode: call('api:refreshPairCode'),
   launcherInfo: call('launcher:info'), launchIncognito: call('launcher:open'), closeIncognito: call('launcher:closeAll'),
   createProjects: call('projects:create'), approve: call('shot:approve'), reject: call('shot:reject'), retry: call('shot:retry'), retryNoImage: call('shot:retryNoImage'), editShot: call('shot:edit'), launchProjectVideos: call('project:launchVideos'), composeProjectNow: call('project:composeNow'),

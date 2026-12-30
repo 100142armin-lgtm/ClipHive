@@ -4,6 +4,7 @@ const { spawn } = require('child_process');
 const ffmpegMgr = require('./ffmpegManager');
 const postProcess = require('./postProcess');
 const { CHALLENGE_PROBE_SCRIPT } = require('./antiRisk');
+const { enrichVideoPromptWithDialogue } = require('./dialoguePrompt');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const resolveFfmpeg = (bin) => (bin && bin !== 'ffmpeg' ? bin : ffmpegMgr.getFfmpegBin());
@@ -393,73 +394,84 @@ function bundleComposeOutputs({ finalFile, subtitleFile = null, burnedVideoFile 
 }
 
 /** 真实驱动：由 main 进程注入各平台网页适配器（adapters/*.js）。 */
-function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, alignSubtitlesFn = null } = {}) {
+function makeRealDriver(adapters, openAccountWindow, { ensureFfmpegFn = null, alignSubtitlesFn = null, onWindowRelease = null } = {}) {
   return {
-    async generate({ account, project = null, stage, shot, dataDir, aspectRatio = '9:16', showWindow = false, onStep = () => {}, isCancelled = () => false }) {
+    async generate({ account, project = null, stage, shot, dataDir, aspectRatio = '9:16', langCode = '', showWindow = false, onStep = () => {}, isCancelled = () => false }) {
       const ad = adapters[account.platform];
       if (!ad) return { ok: false, code: 'ERROR', message: '适配器未实现' };
       const win = await openAccountWindow(account, { show: !!showWindow });
-      if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
-      const res = await ad.generate({ win, account, project, stage, shot, dataDir, aspectRatio, onStep, isCancelled });
-      if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
-      if (!res.ok) {
-        // 全 8 平台统一「遇人机验证即刻停手」安全网：若任意平台失败实因弹出 Cloudflare / reCAPTCHA / 滑块验证，自动升级为 CAPTCHA 立即休眠 30 分钟护号，绝不盲目连撞 3 次！
-        if (res.code !== 'CAPTCHA' && res.code !== 'NO_CREDITS' && res.code !== 'POLICY_BLOCKED' && win && !win.isDestroyed()) {
-          const ch = await win.webContents.executeJavaScript(CHALLENGE_PROBE_SCRIPT, true).catch(() => null);
-          if (ch && ch.detected) {
-            res.code = 'CAPTCHA';
-            res.message = `平台触发人机安全验证（${ch.kind}），已立即停手并保护冷却该号，请点「打开窗口」手动验证一次`;
+      if (isCancelled()) {
+        try { onWindowRelease && onWindowRelease(account, win); } catch { /* ignore */ }
+        return { ok: false, code: 'CANCELLED', message: '任务已取消' };
+      }
+      // 全 6 大视频平台统一自动注入原语种台词原文（仅生成副本发给适配器，不污染原 shot 状态；英文受众正常说英文、非英文语种锁死原语种防说回英文）
+      const effectiveShot = stage === 'video'
+        ? { ...shot, videoPrompt: enrichVideoPromptWithDialogue({ videoPrompt: shot.videoPrompt, voiceover: shot.voiceover, langCode }) }
+        : shot;
+      try {
+        const res = await ad.generate({ win, account, project, stage, shot: effectiveShot, dataDir, aspectRatio, onStep, isCancelled });
+        if (isCancelled()) return { ok: false, code: 'CANCELLED', message: '任务已取消' };
+        if (!res.ok) {
+          // 全 8 平台统一「遇人机验证即刻停手」安全网：若任意平台失败实因弹出 Cloudflare / reCAPTCHA / 滑块验证，自动升级为 CAPTCHA 立即休眠 30 分钟护号，绝不盲目连撞 3 次！
+          if (res.code !== 'CAPTCHA' && res.code !== 'NO_CREDITS' && res.code !== 'POLICY_BLOCKED' && win && !win.isDestroyed()) {
+            const ch = await win.webContents.executeJavaScript(CHALLENGE_PROBE_SCRIPT, true).catch(() => null);
+            if (ch && ch.detected) {
+              res.code = 'CAPTCHA';
+              res.message = `平台触发人机安全验证（${ch.kind}），已立即停手并保护冷却该号，请点「打开窗口」手动验证一次`;
+            }
+          }
+          res.pageSnapshot = await capturePageSnapshot(win);
+          return res;
+        }
+        if (res.ok && res.file) {
+          const qc = await autoProbeMedia(res.file, stage);
+          if (!qc.ok) {
+            return { ok: false, code: 'ERROR', message: '自动质检未通过：' + qc.reason, pageSnapshot: await capturePageSnapshot(win) };
+          }
+          // 二次兜底拦截 Muse 方形小玩偶加载动画（任何尺寸的 1:1 方形 <= 5.5s 都拦截，绝不让它混进质检台或传上云端）
+          if (account.platform === 'muse' && stage === 'video' && qc.width && qc.height) {
+            const maxDim = Math.max(qc.width, qc.height);
+            const isSquare = Math.abs(qc.width - qc.height) / maxDim < 0.08;
+            if (isSquare && (qc.duration <= 5.5 || maxDim <= 320)) {
+              try { fs.unlinkSync(res.file); } catch { /* ignore */ }
+              return { ok: false, code: 'ERROR', message: `拦截到 Muse 头像加载动画（${qc.width}x${qc.height}, ${qc.duration.toFixed(1)}s），已自动丢弃重拍`, pageSnapshot: await capturePageSnapshot(win) };
+            }
+          }
+          // 零成本运动量质检：拦截平台偶发吐出的“完全静止不动的假动态视频”
+          if (stage === 'video' && qc.duration) {
+            const motion = await checkVideoMotion(res.file, qc.duration);
+            if (motion.isStatic) {
+              try { fs.unlinkSync(res.file); } catch { /* ignore */ }
+              return { ok: false, code: 'ERROR', message: `检测到静止假动画（画面几乎未动，变化量 ${motion.diff}），已自动丢弃重拍`, pageSnapshot: await capturePageSnapshot(win) };
+            }
+            // 零成本并行生成：2x2 人物四宫格对比图 + 360p 6fps 极速审片小视频 + 0.05s 高清首帧截图（精准抓 0.01s 领口/五官穿帮）
+            const ts = Date.now();
+            const gridOut = path.join(dataDir, 'assets', `${shot.id}_grid_${ts}.jpg`);
+            const qcVidOut = path.join(dataDir, 'assets', `${shot.id}_qcvid_${ts}.mp4`);
+            const startOut = path.join(dataDir, 'assets', `${shot.id}_start_${ts}.jpg`);
+            const [gridFile, qcVideoFile, startFrameFile] = await Promise.all([
+              buildComparisonGrid({
+                anchorImage: shot.anchorImage || shot.sourceImage || '',
+                videoFile: res.file,
+                durationSec: qc.duration,
+                outImage: gridOut,
+              }),
+              buildQcVideoPreview({ videoFile: res.file, outVideo: qcVidOut }),
+              extractStartFrame(res.file, startOut),
+            ]);
+            res.qcGridFile = gridFile;
+            res.qcVideoFile = qcVideoFile;
+            res.qcStartFrameFile = startFrameFile;
           }
         }
-        res.pageSnapshot = await capturePageSnapshot(win);
+        if (res.ok && stage === 'video' && res.file && !res.tailFrameFile) {
+          const tailOut = path.join(dataDir, 'assets', `${shot.id}_tail_${Date.now()}.jpg`);
+          res.tailFrameFile = await extractTailFrame(res.file, tailOut).catch(() => '');
+        }
         return res;
+      } finally {
+        try { onWindowRelease && onWindowRelease(account, win); } catch { /* ignore */ }
       }
-      if (res.ok && res.file) {
-        const qc = await autoProbeMedia(res.file, stage);
-        if (!qc.ok) {
-          return { ok: false, code: 'ERROR', message: '自动质检未通过：' + qc.reason, pageSnapshot: await capturePageSnapshot(win) };
-        }
-        // 二次兜底拦截 Muse 方形小玩偶加载动画（任何尺寸的 1:1 方形 <= 5.5s 都拦截，绝不让它混进质检台或传上云端）
-        if (account.platform === 'muse' && stage === 'video' && qc.width && qc.height) {
-          const maxDim = Math.max(qc.width, qc.height);
-          const isSquare = Math.abs(qc.width - qc.height) / maxDim < 0.08;
-          if (isSquare && (qc.duration <= 5.5 || maxDim <= 320)) {
-            try { fs.unlinkSync(res.file); } catch { /* ignore */ }
-            return { ok: false, code: 'ERROR', message: `拦截到 Muse 头像加载动画（${qc.width}x${qc.height}, ${qc.duration.toFixed(1)}s），已自动丢弃重拍`, pageSnapshot: await capturePageSnapshot(win) };
-          }
-        }
-        // 零成本运动量质检：拦截平台偶发吐出的“完全静止不动的假动态视频”
-        if (stage === 'video' && qc.duration) {
-          const motion = await checkVideoMotion(res.file, qc.duration);
-          if (motion.isStatic) {
-            try { fs.unlinkSync(res.file); } catch { /* ignore */ }
-            return { ok: false, code: 'ERROR', message: `检测到静止假动画（画面几乎未动，变化量 ${motion.diff}），已自动丢弃重拍`, pageSnapshot: await capturePageSnapshot(win) };
-          }
-          // 零成本并行生成：2x2 人物四宫格对比图 + 360p 6fps 极速审片小视频 + 0.05s 高清首帧截图（精准抓 0.01s 领口/五官穿帮）
-          const ts = Date.now();
-          const gridOut = path.join(dataDir, 'assets', `${shot.id}_grid_${ts}.jpg`);
-          const qcVidOut = path.join(dataDir, 'assets', `${shot.id}_qcvid_${ts}.mp4`);
-          const startOut = path.join(dataDir, 'assets', `${shot.id}_start_${ts}.jpg`);
-          const [gridFile, qcVideoFile, startFrameFile] = await Promise.all([
-            buildComparisonGrid({
-              anchorImage: shot.anchorImage || shot.sourceImage || '',
-              videoFile: res.file,
-              durationSec: qc.duration,
-              outImage: gridOut,
-            }),
-            buildQcVideoPreview({ videoFile: res.file, outVideo: qcVidOut }),
-            extractStartFrame(res.file, startOut),
-          ]);
-          res.qcGridFile = gridFile;
-          res.qcVideoFile = qcVideoFile;
-          res.qcStartFrameFile = startFrameFile;
-        }
-      }
-      if (res.ok && stage === 'video' && res.file && !res.tailFrameFile) {
-        const tailOut = path.join(dataDir, 'assets', `${shot.id}_tail_${Date.now()}.jpg`);
-        res.tailFrameFile = await extractTailFrame(res.file, tailOut).catch(() => '');
-      }
-      return res;
     },
     async compose({ project, dataDir, settings = {}, log = () => {} }) {
       const safeTitle = String(project.title || 'output').replace(/[\\/:*?"<>|]/g, '_').replace(/\.+/g, (m) => (m.length > 1 ? '_' : m)).replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 120) || 'output';

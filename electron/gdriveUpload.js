@@ -372,6 +372,7 @@ async function updateSheetCell({ credential, serviceAccount, sheetUrl, rowIndex 
   const colLetter = colIndexToA1(colIdx);
   const a1Row = Math.max(0, Number(rowIndex) || 0) + 2; // row 1 是表头，数据行 0 对应第 2 行
   const range = `'${title.replace(/'/g, "''")}'!${colLetter}${a1Row}`;
+  const safeValue = sanitizeSheetCellValue(value);
   const putRes = await fetchFn(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
     {
@@ -380,7 +381,7 @@ async function updateSheetCell({ credential, serviceAccount, sheetUrl, rowIndex 
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json; charset=UTF-8',
       },
-      body: JSON.stringify({ range, majorDimension: 'ROWS', values: [[String(value)]] }),
+      body: JSON.stringify({ range, majorDimension: 'ROWS', values: [[safeValue]] }),
     }
   );
   const putData = await putRes.json().catch(() => ({}));
@@ -392,6 +393,103 @@ async function updateSheetCell({ credential, serviceAccount, sheetUrl, rowIndex 
     throw new Error(`写入 Google 表格失败：${msg}`);
   }
   return { ok: true, range, sheetTitle: title, value: String(value) };
+}
+
+/** 防电子表格公式注入（CWE-1236）：USER_ENTERED 模式下对以 =/+/-/@/Tab/CR 开头的文本自动加单引号前缀，保留 URL 超链接与常规文本不变 */
+function sanitizeSheetCellValue(val) {
+  const s = String(val == null ? '' : val);
+  if (/^[=+\-@\t\r]/.test(s)) return `'${s}`;
+  return s;
+}
+
+/** 智能匹配表格表头并规划分列回写方案（表里拆了「状态 / 成品链接 / 质检结果」则精准分列回填；仅含「状态」列则自动合并兼容） */
+function resolveSheetWritebackPlan(headers = [], { statusValue = '已完成', linkValue = '', qcValue = '' } = {}) {
+  const norm = (headers || []).map((h) => String(h || '').trim());
+  const findCol = (re) => norm.findIndex((h) => re.test(h));
+
+  let statusCol = findCol(/^(?:状态|狀態|完成状态|完成狀態|进度|進度|status|state)$/i);
+  if (statusCol < 0) statusCol = findCol(/状态|狀態|status/i);
+
+  // 严格避开「素材链接 / 原图链接 / 参考链接」，只匹配成品/成片/交付链接列
+  const linkCol = norm.findIndex((h) =>
+    !/素材|原图|原圖|参考|參考|输入|輸入/i.test(h) &&
+    /成品链接|成品連結|成片链接|成片連結|视频链接|視頻連結|影片链接|影片連結|交付链接|交付連結|导出链接|result\s*link|output\s*(?:link|url)|video\s*url|final\s*(?:link|url)/i.test(h)
+  );
+
+  const qcCol = findCol(/质检结果|質檢結果|审片结果|審片結果|验收结果|驗收結果|质检|質檢|审片|審片|qc\s*result|qa\s*result|review/i);
+
+  const updates = [];
+  const cleanStatus = String(statusValue || '已完成').trim();
+  const cleanLink = String(linkValue || '').trim();
+  const cleanQc = String(qcValue || '').trim();
+
+  if (linkCol >= 0) {
+    updates.push({ colIdx: statusCol >= 0 ? statusCol : norm.length, field: '状态', value: cleanStatus });
+    if (cleanLink) updates.push({ colIdx: linkCol, field: '成品链接', value: cleanLink });
+  } else {
+    updates.push({ colIdx: statusCol >= 0 ? statusCol : norm.length, field: '状态', value: `${cleanStatus} ${cleanLink}`.trim() });
+  }
+  if (qcCol >= 0 && cleanQc) {
+    updates.push({ colIdx: qcCol, field: '质检结果', value: cleanQc });
+  }
+  return { statusCol, linkCol, qcCol, updates };
+}
+
+/** 成片上传后智能分列回写 Google 表格（单次 values:batchUpdate 原子写入 状态 / 成品链接 / 质检结果） */
+async function writeBackSheetCompletion({ credential, serviceAccount, sheetUrl, rowIndex = 0, statusValue = '已完成', linkValue = '', qcValue = '', fetchFn = fetch }) {
+  const cred = credential || serviceAccount;
+  const spreadsheetId = extractSpreadsheetId(sheetUrl);
+  if (!spreadsheetId) throw new Error('无效的 Google 表格链接或 ID');
+  const token = await getAccessToken(cred, fetchFn);
+  const gid = extractGid(sheetUrl);
+  const title = await resolveSheetTitle({ token, spreadsheetId, gid, fetchFn });
+
+  const headRange = `'${title.replace(/'/g, "''")}'!1:1`;
+  const headRes = await fetchFn(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(headRange)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const headData = await headRes.json().catch(() => ({}));
+  const headers = (headData.values && headData.values[0]) || [];
+
+  const plan = resolveSheetWritebackPlan(headers, { statusValue, linkValue, qcValue });
+  const a1Row = Math.max(0, Number(rowIndex) || 0) + 2;
+  const escapedTitle = title.replace(/'/g, "''");
+  const data = plan.updates.map((u) => {
+    const colLetter = colIndexToA1(u.colIdx);
+    const range = `'${escapedTitle}'!${colLetter}${a1Row}`;
+    const safeVal = sanitizeSheetCellValue(u.value);
+    return { range, field: u.field, value: safeVal, values: [[safeVal]] };
+  });
+
+  const postRes = await fetchFn(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: data.map(({ range, values }) => ({ range, values })),
+      }),
+    }
+  );
+  const postData = await postRes.json().catch(() => ({}));
+  if (!postRes.ok) {
+    const msg = postData?.error?.message || `HTTP ${postRes.status}`;
+    if (/insufficient|scope/i.test(msg)) {
+      throw new Error('当前授权缺少表格写入权限：请到「设置 → 谷歌云盘授权」点一次「🔄 重新授权」即可获得表格读写权限');
+    }
+    throw new Error(`分列回写 Google 表格失败：${msg}`);
+  }
+  return {
+    ok: true,
+    sheetTitle: title,
+    updated: data.map(({ range, field, value }) => ({ range, field, value })),
+    range: data.map((d) => `${d.field}(${d.range.split('!')[1]})`).join('、'),
+  };
 }
 
 module.exports = {
@@ -409,4 +507,7 @@ module.exports = {
   testFolderAccess,
   uploadFileToDrive,
   updateSheetCell,
+  sanitizeSheetCellValue,
+  resolveSheetWritebackPlan,
+  writeBackSheetCompletion,
 };

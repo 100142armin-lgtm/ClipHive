@@ -19,8 +19,8 @@ test('解析英文与免费层 Google Flow 点数', () => {
 
 test('多 Flow 账号同项目按账号隔离私人专案 URL，杜绝跨账号串开被踢到选择账号页', () => {
   const project = { id: 'p1', flowProjectUrl: 'https://flow.google.com/project/legacy-shared-11111111' };
-  const k1 = flow.flowAccountKey({ id: 'acc1', email: 'aschangji@gmail.com' });
-  const k2 = flow.flowAccountKey({ id: 'acc2', email: 'annaanna713m@gmail.com' });
+  const k1 = flow.flowAccountKey({ id: 'acc1', email: 'worker1@example.com' });
+  const k2 = flow.flowAccountKey({ id: 'acc2', email: 'worker2@example.com' });
 
   // 忽略旧版共享 flowProjectUrl，两个账号各自为空，不会串开别人的私人专案
   assert.equal(flow.getFlowProjectUrl(project, k1), '');

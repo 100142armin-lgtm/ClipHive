@@ -3,7 +3,7 @@ import type { AppState } from '../types';
 import { formatDuration, getProjectTimingSummary } from '../utils/time';
 
 type Prog = { active: boolean; fileIndex?: number; totalFiles?: number; fileName?: string; filePercent?: number; overallPercent?: number; speedMBs?: number; etaSec?: number | null };
-type Cache = { totalFiles: number; totalMB: number; cleanableFiles: number; cleanableMB: number; exportsFiles?: number; exportsMB?: number; dataDir?: string };
+type Cache = { totalFiles: number; totalMB: number; cleanableFiles: number; cleanableMB: number; browserCacheFiles?: number; browserCacheMB?: number; orphanCount?: number; exportsFiles?: number; exportsMB?: number; dataDir?: string };
 type MergeItem = { key: string; name: string; file: string; source: 'project' | 'local' };
 
 const formatEta = (sec?: number | null) => {
@@ -115,10 +115,10 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
     }
     setBusy(true);
     try {
-      const res = await window.hive.cacheClean({ includeExports });
+      const res = await window.hive.cacheClean({ includeExports, includeBrowserCache: true });
       setCacheMsg(includeExports
-        ? `🧹 已彻底清空缓存与 exports 成片目录：共删除 ${res.deletedFiles} 个文件，释放 ${res.freedMB} MB`
-        : `🧹 已清理 ${res.deletedFiles} 个中间缓存文件，释放 ${res.freedMB} MB（exports 成片已保留）`);
+        ? `🧹 已彻底清空缓存、浏览器冗余缓存与 exports 成片：共删除 ${res.deletedFiles} 个文件，释放 ${res.freedMB} MB（所有账号登录态完整保留）`
+        : `🧹 已清理 ${res.deletedFiles} 个中间与浏览器冗余缓存，释放 ${res.freedMB} MB（成片与所有账号登录态完整保留）`);
       refreshCache();
     } catch (e: unknown) {
       setCacheMsg('❌ 清理失败：' + (e instanceof Error ? e.message : String(e)));
@@ -194,21 +194,22 @@ export default function Delivery({ s, goSettings }: { s: AppState; goSettings: (
         </div>
 
         <div className="card">
-          <h3>🧹 本地素材清理</h3>
-          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '.4rem' }}>
-            <span className="muted">中间缓存 <b>{cache?.totalMB ?? '…'} MB</b>（可清 <b style={{ color: 'var(--accent)' }}>{cache?.cleanableMB ?? '…'} MB</b>）</span>
+          <h3>🧹 本地缓存与磁盘瘦身（保登录态）</h3>
+          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '.4rem', fontSize: '.86rem' }}>
+            <span className="muted">业务缓存 <b>{cache?.totalMB ?? '…'} MB</b>（可清 <b style={{ color: 'var(--accent)' }}>{cache?.cleanableMB ?? '…'} MB</b>）</span>
+            <span className="muted">浏览器冗余缓存 <b style={{ color: (cache?.browserCacheMB || 0) > 300 ? 'var(--warn)' : 'var(--accent)' }}>{cache?.browserCacheMB ?? '…'} MB</b></span>
             <span className="muted">成片目录 exports <b>{cache?.exportsMB ?? '0'} MB</b>（{cache?.exportsFiles ?? 0} 个）</span>
           </div>
           {cache?.dataDir && <div className="path-chip" style={{ margin: '.5rem 0' }} title={cache.dataDir}>{cache.dataDir}</div>}
           <label className="check-row">
             <input type="checkbox" checked={!!s.settings.autoCleanAssets} onChange={(e) => window.hive.setSettings({ autoCleanAssets: e.target.checked })} />
-            成片合成后自动清理下载素材与中间片段
+            成片合成后自动清理下载素材与中间片段（每次启动也会自动保洁超 200MB 的浏览器缓存与超 7 天旧日志）
           </label>
           <div className="row" style={{ marginTop: '.6rem', flexWrap: 'wrap', gap: '.4rem' }}>
             <button className="btn ghost sm" onClick={() => window.hive.openCacheDir('assets')}>📂 打开中间缓存</button>
             <button className="btn ghost sm" onClick={() => window.hive.openCacheDir('exports')}>📂 打开 exports 成片</button>
-            <button className="btn bad sm" disabled={busy} onClick={() => clean(false)}>🗑️ 清空中间缓存</button>
-            <button className="btn ghost sm" style={{ borderColor: 'var(--bad)', color: 'var(--bad)' }} disabled={busy} onClick={() => clean(true)}>🧹 清空缓存+exports</button>
+            <button className="btn bad sm" disabled={busy} onClick={() => clean(false)}>🗑️ 一键清缓存（保成片/保登录）</button>
+            <button className="btn ghost sm" style={{ borderColor: 'var(--bad)', color: 'var(--bad)' }} disabled={busy} onClick={() => clean(true)}>🧹 清缓存+exports</button>
           </div>
           {cacheMsg && <div className="note-box">{cacheMsg}</div>}
         </div>

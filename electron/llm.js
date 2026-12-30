@@ -1143,6 +1143,7 @@ async function _rewritePromptSingle({ key, base, model, originalPrompt, feedback
     ? `The previous ${mediaWord} prompt was blocked by the platform's safety/content policy filter (${String(feedback || 'policy filter').slice(0, 180)}).
 Rewrite it into a 100% policy-safe, family-friendly, uplifting English cinematic ${mediaWord} prompt that preserves the exact core story, main adult characters, lighting, and visual emotion while STRICTLY removing/softening common AI video safety triggers:
 - Replace words like "blood / blood-red / crimson / drowning / falling / terror / crying / tears / screaming / dying" with safe cinematic visual equivalents (e.g. "deep sunset-amber rushing river", "dramatic rainstorm", "heartfelt emotional relief", "gentle glistening eyes").
+- Replace slavery/bondage/horror triggers like "iron chains / tightening chains / shackles / demon / collapsing in agony" with safe allegorical equivalents (e.g. "swirling dark symbolic shadow mist weighing heavily over the shoulders", "weary bowed posture carrying a heavy woven bundle", "dramatic storm-lit sky").
 - Avoid explicit depictions of infants/babies/minors in distress or danger (if an infant/baby is mentioned, soften to "warm glowing swaddled bundle of light" or focus framing on the adult characters and golden props).
 - Return ONLY raw plain English prose (NO JSON, NO curly braces, NO markdown fences, NO quotes).`
     : `The boss reviewed the generated ${mediaWord} and gave revision feedback (often in Chinese):

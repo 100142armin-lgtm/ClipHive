@@ -33,7 +33,7 @@ const SEL = {
 
 const TEXT = {
   quota: /out of credits|usage limit|limit reached|token limit|weekly limit (?:reached|hit)|you've reached your|once the limit resets|limit resets|额度不足|积分不足|达到[^\n]{0,16}上限|已达[^\n]{0,16}上限|达上限|额度(?:已|仍)?满|额度用完|视频生成(?:数量|额度)[^\n]{0,10}(?:上限|已满|仍满)|近\s*7\s*天[^\n]{0,20}(?:上限|已满|仍满)/i,
-  policyRefusal: /\bpolic(?:y|ies)\b|guideline|\bviolat|inappropriate|harmful|sexually|explicit content|违规|不符合政策|无法生成此类/i,
+  policyRefusal: /\bpolic(?:y|ies)\b|guideline|\bviolat|inappropriate|harmful|sexually|explicit content|blocked by (?:the )?(?:image|video|media|content)?\s*(?:tool'?s?\s*)?safety\s*(?:check|filter|system)|safety\s*(?:check|filter|system)\b|content\s*(?:filter|moderation)|cannot\s+(?:generate|create)\s+(?:this|that)\s+(?:image|video)|违规|不符合政策|无法生成此类|安全审核|安全检查|内容过滤/i,
   providerError: /\bupstream\b|\bINTERNAL\b|bad gateway|gateway time-?out|service (?:is |was )?(?:temporarily |currently )?(?:unavailable|down|overloaded)|\boverloaded\b|internal (?:server )?error|something went wrong|服务(?:暂时)?不可用|内部错误/i,
   mediaReport: /\.(?:webp|png|jpe?g|mp4|webm)\b|imagine_media|deliverable|generated\s+.*(?:image|video)|artifact|here(?:'|’)s your (?:video|clip|image)|your (?:video|clip) is ready|视频已生成|这是你的视频|做好了|已生成|生成完成/i,
   mediaOffer: /want me to (?:animate|bring (?:it|this) to life|turn (?:it|this) into)|\banimate (?:it|this)\b/i,
@@ -489,7 +489,7 @@ async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:1
         const link = el.tagName === 'A' ? el : (el.querySelector ? el.querySelector('a[href*=".mp4"], a[href*=".webm"], a[download]') : null);
         const vSrc = (v ? (v.currentSrc || v.src || ((v.querySelector('source') || {}).src) || '') : '') || (link ? link.href || '' : '');
         const iSrc = img ? (img.currentSrc || img.src || '') : '';
-        const isVid = /video/i.test(tid || '') || !!v || (link && /\.(?:mp4|webm)|download/i.test(link.href || '') || (link && link.hasAttribute('download')));
+        const isVid = /video/i.test(tid || '') || !!v || (link && /\\.(?:mp4|webm)|download/i.test(link.href || '') || (link && link.hasAttribute('download')));
         if (isVid) {
           if (vSrc && BAD_SRC.test(vSrc)) return;
           if (v && v.readyState < 1 && vSrc && !stop) { try { v.load(); } catch {} }
@@ -593,6 +593,7 @@ async function generate({ win, account, stage, shot, dataDir, aspectRatio = '9:1
 module.exports = {
   platform: 'muse',
   MUSE,
+  TEXT,
   parseTokenAmount,
   parseQuotaText,
   buildMusePrompt,

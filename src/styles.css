@@ -258,7 +258,38 @@ tbody tr:hover { background: var(--surface); }
 
 .thumb { width: 11rem; height: 6.2rem; border-radius: .65rem; border: 1px solid var(--line); object-fit: cover; background: var(--bg); display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: .8rem; text-align: center; }
 .modal { position: fixed; inset: 0; background: rgba(4, 8, 18, .68); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; z-index: 30; }
-.modal .card { width: min(38rem, 92vw); background: var(--card-solid); }
+.modal > .card { width: min(38rem, 92vw); background: var(--card-solid); }
+.engine-pick-card {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  padding: .9rem 1.05rem;
+  border-radius: .82rem;
+  border: 1.5px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color .16s, background .16s, box-shadow .16s, transform .14s;
+}
+.engine-pick-card:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--card-solid);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .08);
+  transform: translateY(-1px);
+}
+.engine-pick-card.recommended {
+  border-color: color-mix(in srgb, var(--ok) 58%, var(--line));
+  background: color-mix(in srgb, var(--ok) 5%, var(--surface));
+}
+.engine-pick-card.recommended:hover:not(:disabled) {
+  border-color: var(--ok);
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--ok) 18%, transparent);
+}
+.engine-pick-card:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
 .keybox { display: flex; gap: .45rem; align-items: center; }
 .keybox input { flex: 1; font-family: Consolas, monospace; }
 .badge { background: var(--bad); color: #fff; border-radius: 99px; padding: 0 .42rem; font-size: .72rem; font-weight: 700; }
@@ -643,3 +674,253 @@ tbody tr:hover { background: var(--surface); }
 .gate-check { display: flex; align-items: center; gap: .55rem; margin: 0; font-weight: 600; cursor: pointer; }
 .gate-check input { width: auto; }
 .gate-actions { display: flex; gap: .6rem; justify-content: space-between; align-items: center; }
+
+/* ===== 账号管理：现代化高颜值卡片视图 ===== */
+.pool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(11.6rem, 1fr));
+  gap: .58rem;
+  margin-bottom: .85rem;
+}
+.pool-mini-card {
+  background: var(--card-solid);
+  border: 1px solid var(--line);
+  border-radius: .82rem;
+  padding: .62rem .78rem;
+  cursor: pointer;
+  transition: border-color .16s, box-shadow .16s, transform .14s, background .16s;
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  min-width: 0;
+}
+.pool-mini-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .06);
+}
+.pool-mini-card.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--card-solid));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent), 0 4px 14px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.pool-mini-card.empty { opacity: .72; }
+.pool-mini-card.empty:hover, .pool-mini-card.empty.on { opacity: 1; }
+.pool-mini-num {
+  font-size: 1.24rem;
+  font-weight: 800;
+  color: var(--accent);
+  line-height: 1.1;
+  letter-spacing: -.3px;
+  font-variant-numeric: tabular-nums;
+}
+.pool-mini-num small { font-size: .74rem; font-weight: 600; color: var(--muted); margin-left: .15rem; }
+
+.acc-list {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+}
+.acc-card {
+  display: grid;
+  grid-template-columns: minmax(17rem, 1.5fr) minmax(13rem, 1.15fr) auto;
+  align-items: center;
+  gap: .9rem;
+  padding: .72rem .92rem;
+  border-radius: .85rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid color-mix(in srgb, var(--ok) 65%, var(--line));
+  transition: border-color .16s, box-shadow .16s, background .16s;
+}
+.acc-card:hover {
+  background: var(--card-solid);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-left-color: var(--accent);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .06);
+}
+.acc-card.is-busy {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--card-solid));
+}
+.acc-card.is-offline { border-left-color: var(--bad); }
+.acc-card.is-cool { border-left-color: var(--warn); }
+.acc-card.is-disabled { border-left-color: var(--muted); opacity: .66; }
+
+.acc-identity {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  min-width: 0;
+}
+.acc-avatar-wrap {
+  position: relative;
+  width: 2.6rem;
+  height: 2.6rem;
+  flex-shrink: 0;
+}
+.acc-avatar-img, .acc-avatar-fallback {
+  width: 2.6rem;
+  height: 2.6rem;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 1rem;
+  color: #fff;
+  object-fit: cover;
+  border: 1.5px solid var(--line);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .1);
+}
+.acc-plat-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  width: 1.18rem;
+  height: 1.18rem;
+  border-radius: 50%;
+  background: var(--card-solid);
+  border: 1.5px solid var(--card-solid);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.acc-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: .22rem;
+}
+.acc-title-row {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  min-width: 0;
+}
+.acc-name {
+  font-weight: 700;
+  font-size: .92rem;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.acc-sub-row {
+  display: flex;
+  align-items: center;
+  gap: .32rem;
+  flex-wrap: wrap;
+}
+.acc-email-sub {
+  font-size: .76rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 16rem;
+}
+.acc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .2rem;
+  padding: .06rem .42rem;
+  border-radius: 99px;
+  font-size: .7rem;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--card-solid);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.acc-chip.ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+  background: color-mix(in srgb, var(--ok) 9%, var(--card-solid));
+}
+.acc-chip.accent {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent) 9%, var(--card-solid));
+}
+.acc-chip.warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--card-solid));
+}
+
+.acc-quota {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: .24rem;
+}
+.acc-quota-main {
+  font-size: .84rem;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+.acc-quota-sub {
+  font-size: .74rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+.acc-quota-err {
+  font-size: .74rem;
+  color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 8%, transparent);
+  border-radius: .4rem;
+  padding: .16rem .42rem;
+  line-height: 1.35;
+}
+.acc-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .32rem;
+  flex-wrap: wrap;
+}
+.acc-act-divider {
+  width: 1px;
+  height: 1.15rem;
+  background: var(--line);
+  margin: 0 .12rem;
+}
+.acc-ico-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 1.85rem;
+  min-width: 1.85rem;
+  padding: 0 .45rem;
+  border-radius: .5rem;
+  border: 1px solid var(--line);
+  background: var(--card-solid);
+  color: var(--muted);
+  font-size: .76rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all .14s;
+}
+.acc-ico-act:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--card-solid));
+}
+.acc-ico-act.danger:hover:not(:disabled) {
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--line));
+  background: color-mix(in srgb, var(--bad) 9%, var(--card-solid));
+}
+@media (max-width: 980px) {
+  .acc-card {
+    grid-template-columns: 1fr;
+    gap: .6rem;
+  }
+  .acc-actions { justify-content: flex-start; }
+}

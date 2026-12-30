@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AppState, UpdateInfo, UpdateProgress } from '../types';
+import type { AppState, BrowserEngineInfo, UpdateInfo, UpdateProgress } from '../types';
 import { EyeIcon, EyeOffIcon, CopyIcon, TrashIcon } from '../icons';
 import CloudAuthCard from '../components/CloudAuthCard';
 import ProductionPrefsCard from '../components/ProductionPrefsCard';
@@ -37,9 +37,13 @@ export default function Settings({
   const [showRepoEdit, setShowRepoEdit] = useState(false);
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [updNote, setUpdNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [engInfo, setEngInfo] = useState<BrowserEngineInfo | null>(null);
   const saved = s.settings.llm;
 
   useEffect(() => { window.hive.apiInfo().then(setApi); }, [s.settings.pairCode]);
+  useEffect(() => {
+    window.hive.browserEngineInfo().then(setEngInfo).catch(() => {});
+  }, [s.settings.browserEngine, s.settings.chromeBrowserId]);
   useEffect(() => {
     window.hive.appInfo().then((info) => {
       if (info?.version) setAppVer(info.version);
@@ -340,9 +344,45 @@ export default function Settings({
           </div>
           <p className="muted" style={{ marginTop: 0 }}>真实网页模式将在后台驱动所选平台池的隔离浏览器窗口自动上传首帧/尾帧、发送提示词、等待渲染并下载成片（Muse AI、Google Flow、Google Vids 三大池已全量就绪）。</p>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '.55rem', marginTop: '.4rem' }}>
+            <div style={{ padding: '.6rem .75rem', borderRadius: '.65rem', background: 'var(--surface)', border: '1px solid var(--line)' }}>
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '.5rem', flexWrap: 'wrap' }}>
+                <div className="row" style={{ gap: '.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <b style={{ fontSize: '.86rem' }}>🌐 本机正版浏览器（Chromium 内核）</b>
+                  <span className={`tag ${engInfo?.chromeAvailable ? 't-approved' : 't-review'}`}>
+                    {engInfo?.chromeAvailable ? `● 已就绪：${engInfo.chromeName}` : '未检测到 Chrome/Edge'}
+                  </span>
+                </div>
+                {engInfo && engInfo.detected.length > 1 && (
+                  <select
+                    style={{ width: 'auto', minWidth: '10.5rem', padding: '.22rem .45rem', fontSize: '.8rem' }}
+                    value={s.settings.chromeBrowserId || ''}
+                    onChange={(e) => window.hive.setSettings({ chromeBrowserId: e.target.value })}
+                    title="选择「正版浏览器引擎」优先使用的本机 Chromium 浏览器"
+                  >
+                    <option value="">自动优先 Google Chrome</option>
+                    {engInfo.detected.map((b) => (
+                      <option key={b.id} value={b.id}>{b.name}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <div className="muted" style={{ fontSize: '.76rem', lineHeight: 1.48, marginTop: '.35rem' }}>
+                {engInfo && !engInfo.chromeAvailable ? (
+                  <span style={{ color: 'var(--warn)' }}>⚠ 未检测到 Chrome / Edge / Brave，当前账号将使用内置浏览器引擎；安装 Google Chrome 后即可在登录新号时自由选用。</span>
+                ) : (
+                  <span>
+                    已登录老号自动保持原引擎免重登；新号在「账号管理」点登录时自由二选一（正版 Chrome / 内置浏览器），同池无缝混跑，<b>100% 不碰你的私人 Chrome</b>。
+                  </span>
+                )}
+              </div>
+            </div>
             <label className="check-row" style={{ margin: 0, padding: '.55rem .7rem', borderRadius: '.6rem', background: 'var(--surface)', border: '1px solid var(--line)' }}>
               <input type="checkbox" checked={s.settings.allowSystemNetwork !== false} onChange={(e) => window.hive.setSettings({ allowSystemNetwork: e.target.checked })} />
               <span>默认兼容系统代理 / 全局 VPN（未给账号单配代理时自动走当前梯子）</span>
+            </label>
+            <label className="check-row" style={{ margin: 0, padding: '.55rem .7rem', borderRadius: '.6rem', background: 'var(--surface)', border: '1px solid var(--line)' }}>
+              <input type="checkbox" checked={s.settings.sameIpStagger !== false} onChange={(e) => window.hive.setSettings({ sameIpStagger: e.target.checked })} />
+              <span>🛡️ 同 IP 串行错峰防风控（多号共用同一网络时，同平台自动错开 5~12 秒提交；已给每个号单配独立代理可取消）</span>
             </label>
             <label className="check-row" style={{ margin: 0, padding: '.55rem .7rem', borderRadius: '.6rem', background: 'var(--surface)', border: '1px solid var(--line)' }}>
               <input type="checkbox" checked={!!s.settings.showWorkerWindow} onChange={(e) => window.hive.setSettings({ showWorkerWindow: e.target.checked })} />

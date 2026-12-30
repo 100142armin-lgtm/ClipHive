@@ -33,6 +33,9 @@ function diagnosePolicyBlock({ platform = '', hasRefImg = false, prompt = '', ra
   if (/\b(?:terror|panic|desperate|scream|crying|tears|sob|suffering|agony)\b|惊恐|绝望|哭泣|泪水/i.test(text)) {
     triggers.push('含强烈惊恐/哭泣痛苦情绪词');
   }
+  if (/\b(?:chain|chains|shackle|shackles|bondage|enslave|slave|torture|abuse|demon)\b|铁链|锁链|捆绑|束缚|虐待|恶魔/i.test(text)) {
+    triggers.push('含铁链/捆绑/恶魔等易被欧美安全模型误判为奴役或暴力束缚的词');
+  }
   if (/^\s*\{\s*"prompt"/i.test(text)) {
     triggers.push('提示词误包了 JSON 外壳');
   }
@@ -80,7 +83,13 @@ class Engine {
     try {
       const s = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       // 崩溃恢复：重启后把 running 全部回滚为 queued，避免“做一半脱节”
-      for (const a of s.accounts) { a.busy = false; a.busySince = 0; a.currentTaskTitle = ''; }
+      // 无痛升级兼容：升级前在内置浏览器已登录的老账号自动归属 builtin，绝不强迫老号重输账号密码！
+      for (const a of s.accounts) {
+        a.busy = false;
+        a.busySince = 0;
+        a.currentTaskTitle = '';
+        if (a.loggedIn && !a.sessionEngine) a.sessionEngine = 'builtin';
+      }
       for (const p of s.projects) for (const sh of p.shots) if (sh.status === 'running') { sh.status = 'queued'; sh.currentAccount = null; }
       s.settings = s.settings || {};
       if (!s.settings.apiToken) s.settings.apiToken = require('crypto').randomBytes(16).toString('hex');
@@ -103,9 +112,12 @@ class Engine {
       if (s.settings.trimBreath === undefined) s.settings.trimBreath = false;
       if (s.settings.subtitleMode === undefined) s.settings.subtitleMode = 'off';
       if (!['image_only', 'clips_only', 'final_video'].includes(s.settings.deliveryMode)) s.settings.deliveryMode = 'final_video';
+      if (!['auto', 't2v', 'i2v'].includes(s.settings.genMode)) s.settings.genMode = 'auto';
       if (s.settings.maxVisualRetries === undefined) s.settings.maxVisualRetries = 2;
       if (s.settings.autoCleanAssets === undefined) s.settings.autoCleanAssets = false;
       if (s.settings.sameIpStagger === undefined) s.settings.sameIpStagger = true;
+      if (!['chrome', 'builtin'].includes(s.settings.browserEngine)) s.settings.browserEngine = 'chrome';
+      if (s.settings.chromeBrowserId === undefined) s.settings.chromeBrowserId = '';
       if (s.settings.gdrive === undefined) s.settings.gdrive = null;
       if (!s.metrics || typeof s.metrics !== 'object') s.metrics = {};
       return s;
@@ -141,9 +153,12 @@ class Engine {
           trimBreath: false,
           subtitleMode: 'off',
           deliveryMode: 'final_video',
+          genMode: 'auto',
           maxVisualRetries: 2,
           autoCleanAssets: false,
           sameIpStagger: true,
+          browserEngine: 'chrome',
+          chromeBrowserId: '',
           gdrive: null,
           apiToken: require('crypto').randomBytes(16).toString('hex'),
           pairCode: genPair(),
@@ -313,6 +328,7 @@ class Engine {
         shot: job.shot,
         dataDir: this.dataDir,
         aspectRatio: this.state.settings.aspectRatio || '9:16',
+        langCode: this.state.settings.langCode || '',
         showWindow: !!this.state.settings.showWorkerWindow,
         onStep,
         isCancelled: isStale,
@@ -631,7 +647,7 @@ class Engine {
   /** 统计本地缓存（assets/imports/media/postprocess/updates）与最终成片目录（exports/）的真实磁盘占用 */
   getCacheStats() {
     const keep = this._activeAssetSet();
-    const cacheDirs = ['assets', 'imports', 'media', 'postprocess', 'updates'].map((d) => path.join(this.dataDir, d));
+    const cacheDirs = ['assets', 'imports', 'media', 'postprocess', 'updates', 'cache', 'tmp_downloads'].map((d) => path.join(this.dataDir, d));
     let totalFiles = 0, totalBytes = 0, cleanableFiles = 0, cleanableBytes = 0;
     const walk = (d, onFile) => {
       if (!fs.existsSync(d)) return;
@@ -664,7 +680,7 @@ class Engine {
   /** 一键清理所有非活跃项目的本地下载素材与中间缓存（includeExports:true 时一并清空 exports/ 历史成片目录） */
   cleanAllUnusedAssets({ includeExports = false } = {}) {
     const keep = this._activeAssetSet();
-    const dirs = ['assets', 'imports', 'media', 'postprocess', 'updates'].map((d) => path.join(this.dataDir, d));
+    const dirs = ['assets', 'imports', 'media', 'postprocess', 'updates', 'cache', 'tmp_downloads'].map((d) => path.join(this.dataDir, d));
     if (includeExports) dirs.push(path.join(this.dataDir, 'exports'));
     let deletedFiles = 0, freedBytes = 0;
     const walkClean = (d, isRoot = false) => {

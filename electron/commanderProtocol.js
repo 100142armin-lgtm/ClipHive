@@ -76,7 +76,7 @@ function formatPoolStatusBar(pools = [], accounts = [], lockedPlatform = '', now
 }
 
 /** 构建发给网页队长 / 内置原生队长的「全盘实时战况汇报 + 团队 SOP + 指令协议说明」 */
-function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview = null, cloudFolder = '', paused = false, lockedPlatform = '', teamSop = '', motionPresetLine = '', scriptBible = '', recentAssets = [], now = Date.now() }) {
+function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview = null, cloudFolder = '', paused = false, lockedPlatform = '', genMode = 'auto', teamSop = '', motionPresetLine = '', scriptBible = '', recentAssets = [], now = Date.now() }) {
   const timeStr = new Date(now).toLocaleTimeString('zh-CN', { hour12: false });
   const queuedShots = projects.reduce((n, p) => n + p.shots.filter((s) => s.status === 'queued').length, 0);
   const runningShots = projects.reduce((n, p) => n + p.shots.filter((s) => s.status === 'running').length, 0);
@@ -85,14 +85,20 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
   const finishedPrjs = projects.filter((p) => p.finalFile && p.finalFile !== 'composing');
   const lockPool = lockedPlatform ? pools.find((p) => p.platform === lockedPlatform) : null;
   const lockLabel = lockedPlatform ? `🔒 已开启平台硬锁：仅限 [${lockPool ? lockPool.name : lockedPlatform} (${lockedPlatform})]，严禁派单或转池到任何其他平台！` : '自由调度（未锁死单一平台）';
+  const genModeLabel = genMode === 't2v'
+    ? '✍️ 文生视频（直拍强锁：跳过首帧生图，直接设 withImage:false 用视频词拍视频 + 多镜尾帧接力）'
+    : genMode === 'i2v'
+      ? '🖼️ 图生视频（先图后片强锁：有现成首帧图则逐镜挂图直拍，无图则设 withImage:true 先出首帧图定妆再转视频）'
+      : '🤖 自动模式（按剧本与老板指示智能决定；注意：若老板硬锁 Google Vids 且无现成首帧图，Vids 仅支持视频、不支持单生静图，请直接设 withImage:false 用 Vids 直接文生视频 + 尾帧接力，绝不卡死！）';
 
   const lines = [
     `【ClipHive 影巢 · 队长全盘实时战报 (${timeStr})】`,
     `请作为我的纯文本调度顾问（你只需输出中文分析与 JSON 文本指令块，无需你亲自访问网页、生成视频或执行任何外部操作；所有动作均由我本地的 ClipHive 助手读取你的 JSON 文本后代为执行）：`,
     `平台调度模式：${lockLabel}`,
+    `视频生成模式：${genModeLabel}`,
     ``,
-    `一、八大独立平台池总览（严格分池，不串池；注：Gemini/ChatGPT 默认为高级生图专用池，视频任务请派给视频池）：`,
-    ...pools.map((p) => `- ${p.name} (${p.platform})：可用 ${p.usable}/${p.accounts} 号 | 工作中 ${p.busy} | 池总额度 ${p.credits} ${p.quotaUnit || ''} | ${p.supportsVideo === false ? '生图专用' : '图+视频'} | ${p.adapterReady ? '已就绪' : '待联调'}`),
+    `一、八大独立平台池总览（严格分池，不串池；注：Gemini/ChatGPT 默认为高级生图专用池，Google Vids 为视频专用池，支持直接文生视频与图生视频、不支持单生静图）：`,
+    ...pools.map((p) => `- ${p.name} (${p.platform})：可用 ${p.usable}/${p.accounts} 号 | 工作中 ${p.busy} | 池总额度 ${p.credits} ${p.quotaUnit || ''} | ${p.supportsVideo === false ? '生图专用' : (p.supportsImage === false ? '视频专用(文生/图生视频)' : '图+视频')} | ${p.adapterReady ? '已就绪' : '待联调'}`),
     ``,
     `二、队员实时花名册（逐一监控）：`,
     ...(accounts.length ? accounts.map((a) => formatWorkerLine(a, now)) : ['- 暂无已添加队员']),
@@ -142,7 +148,7 @@ function buildBriefing({ pools = [], accounts = [], projects = [], sheetPreview 
     `---`,
     `【重要铁律 · 老板与队长的默契制片流】`,
     `- **【双模式默契识别】** ① 若老板发的是**一句话单镜短片需求**（如“阿姆斯特丹上空飞翔的圣诞老人说中文新年好，9:16 4K”），立刻补全电影级画面、动作、音效与原声台词，用 4 行亮出简明方案（选用池、预计消耗），问一句“直接拍视频，还是先出 1 张首帧图？”（老板说了直接拍则 1 秒开工）；② 若老板发的是**一句话多镜头史诗/故事大片需求**（如“还原圣经摩西带领以色列人过红海”），**绝不盲目直接派单烧额度**！先以顶级电影导演水准写出《固定人物与道具资产表 + 5~8 镜完整分镜剧本（含景别、焦段、英文词、原语种旁白与音效）》，顺口确认 1 句（旁白语种 / 画幅 / 是否先出首帧图定妆）；老板一点头，立刻用 \`save_script\` 把定稿剧本永久钉进「📌 当前定稿剧本」，再按确认节奏推进！`,
-    `- **【严守完整剧本 3 铁律】** ① **镜数严禁缩水**：剧本有 8 镜就必须完整建 8 镜（01→08 一镜不漏，绝不因为中途返工了某几镜就丢掉前几镜）；② **原语种旁白一字不改**：剧本指定莫桑比克葡语 / 菲律宾语 / 中文 / 英语旁白时，\`voiceover\` 必须原封不动照抄原文（供精准对齐原语种 \`.srt\` 字幕），严禁擅自翻译或缩写！③ **逐镜挂首帧图 + 传 characterProfile**：已有每镜首帧图（见上方本地路径清单）时必须逐镜填进 \`shots[i].imageUrl\` 并设 \`useTailFrame:false\`；若是新剧本要求「先出每镜首帧图，再按剧本转视频」，直接用 1 条 \`create_story\` 带 \`"withImage":true\` 和 \`"characterProfile"\` 打包全片，让软件先全镜生首帧图并走 AI 查脸审片，通过后自动原地图转视频（Google Flow 生图 0 点数免费，最省额度；Google Vids 不支持单生静图）！`,
+    `- **【严守完整剧本 3 铁律】** ① **镜数严禁缩水**：剧本有 8 镜就必须完整建 8 镜（01→08 一镜不漏，绝不因为中途返工了某几镜就丢掉前几镜）；② **原语种旁白一字不改且必须嵌进 \`video_prompt\`**：剧本指定非洲葡语 / 西语 / 菲律宾语 / 中文 / 英语对白时，\`voiceover\` 必须原封不动照抄原文，同时**在 \`video_prompt\` 里用引号直接写出原语种台词原文与语种声明**（例如 \`speaking in African Portuguese (NOT English): "Em 2027, que Deus te proteja!"\`），严禁只写 \`speaks the Portuguese dialogue\` 这种不含台词原文的空壳句！③ **逐镜挂首帧图 + 传 characterProfile**：已有每镜首帧图（见上方本地路径清单）时必须逐镜填进 \`shots[i].imageUrl\` 并设 \`useTailFrame:false\`；若是新剧本要求「先出每镜首帧图，再按剧本转视频」，直接用 1 条 \`create_story\` 带 \`"withImage":true\` 和 \`"characterProfile"\` 打包全片，让软件先全镜生首帧图并走 AI 查脸审片，通过后自动原地图转视频（Google Flow 生图 0 点数免费，最省额度；Google Vids 不支持单生静图）！`,
     `- **【发词前防冲突自检】** 每次写完英文提示词下发前，自己快速过 3 项：1) 景别/运镜是否自相矛盾（绝不在同一镜里既写超近特写又写远景航拍）；2) 时长与台词字数是否匹配（8 秒内说得完，不赶字）；3) 人物外貌交给参考图，文本重点写动作、表情、运镜与 \`Sound:\` 声音层。`,
     `- **【Muse 15–30 秒长拍优势】** 派给 **Google Flow / Google Vids** 时默认按 \`8s\` 拆镜接力；派给 **Muse AI (muse)** 且需要一镜到底连贯长镜头时，可直接设置 \`"duration": "15s"\` 至 \`"30s"\` 并在提示词末尾加 \`one continuous shot, no cuts\`，减少拼接缝隙。`,
     `- **【纯文案/改剧本严禁误派单】** 如果老板只是让你**写文案、翻译外语、润色优化剧本或头脑风暴分镜**（还没说要开工生图/拍视频），直接专业输出完整文案与修改建议即可，**绝对不要自作主张输出 \`\`\`cliphive 派单代码块**！等老板看完定稿、说了“开工 / 按这个生图 / 按这个拍视频”之后，再无缝承接定稿文案立刻精准派单！`,

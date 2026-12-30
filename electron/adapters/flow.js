@@ -100,7 +100,7 @@ async function switchToStandardComposer(page) {
       }
       // 2. 若底部「Flow 代理」开关是按下的，点一下切回标准生成模式（此时才會出现「設定觸發條件」按鈕）
       const sw = document.querySelector(${JSON.stringify(SEL.agentSwitch)})
-        || Array.from(document.querySelectorAll('button')).find((b) => /Flow\s*代理|Flow\s*agent/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
+        || Array.from(document.querySelectorAll('button')).find((b) => /Flow\\s*代理|Flow\\s*agent/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
       if (sw && sw.getAttribute('aria-pressed') === 'true') {
         sw.scrollIntoView({ block: 'center' });
         const r = sw.getBoundingClientRect();
@@ -318,7 +318,7 @@ async function ensureInProjectWorkspace(page, timeoutMs = 45000, { project = nul
       const signInBtn = Array.from(document.querySelectorAll('a, button')).find((b) => /^(?:sign in|登入|登录|get started|create with flow)$/i.test((b.innerText || '').trim()));
       return {
         inPrj: inPrj && (hasComposer || hasAgentPanel || hasAgentSwitch),
-        onHome: !inPrj && /flow\.google\.com|labs\.google/i.test(location.hostname),
+        onHome: !inPrj && /flow\\.google\\.com|labs\\.google/i.test(location.hostname),
         login: !!loginForm || (!!signInBtn && !document.querySelector('flow-header-user-icon')),
       };
     })()`).catch(() => ({ inPrj: false, onHome: false, login: false }));
@@ -934,7 +934,7 @@ async function uploadFirstFrame(page, imagePath) {
       // 1. 优先处理裁剪确认弹窗（Save / Crop & Save / 儲存 / 確認）
       const cropBtn = Array.from(document.querySelectorAll('mat-dialog-container button, [role="dialog"] button')).find((b) => {
         const t = (b.innerText || '').trim();
-        return !b.disabled && /^(?:save|crop|crop\s*&\s*save|儲存|保存|確認|确认|套用|完成)$/i.test(t);
+        return !b.disabled && /^(?:save|crop|crop\\s*&\\s*save|儲存|保存|確認|确认|套用|完成)$/i.test(t);
       });
       if (cropBtn) {
         const r = cropBtn.getBoundingClientRect();
@@ -1319,7 +1319,7 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
       const batchGrew = batches.length > base.batchCount;
       const topTxt = top ? (top.innerText || '').slice(0, 800) : '';
       const anySpinner = !!(top && top.querySelector('mat-progress-spinner, mat-progress-bar, [role="progressbar"]'))
-        || /\b\d{1,2}%\b/.test(topTxt)
+        || /\\b\\d{1,2}%\\b/.test(topTxt)
         || !!document.querySelector('flow-project-page mat-progress-spinner, flow-project-page [role="progressbar"]');
 
       // 2. 检测顶部新批次是否已直接变成「重試 / Failed」失败态（绝不再傻等 5 分钟！）
@@ -1330,7 +1330,7 @@ async function generate({ win, account, project = null, stage, shot, dataDir, as
 
       if (alertErr) return { flowError: alertErr, loading: anySpinner, editorHasText };
       if (topFailed) {
-        const reason = topTxt.replace(/\s+/g, ' ').slice(0, 140);
+        const reason = topTxt.replace(/\\s+/g, ' ').slice(0, 140);
         return { flowError: reason || '平台卡片显示生成失败/需重试', loading: false, editorHasText };
       }
 

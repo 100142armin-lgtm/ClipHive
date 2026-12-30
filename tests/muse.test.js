@@ -58,3 +58,16 @@ test('精准拦截 Muse 方形短时头像动画，不误杀真实生成的 16:9
   assert.equal(muse.isLikelyMascotVideo({ width: 720, height: 1280, duration: 4.0 }), false);
   assert.equal(muse.isLikelyMascotVideo({ width: 1024, height: 1024, duration: 8.0 }), false);
 });
+
+test('Muse 安全检查拦截词库立即命中 safety check，且 Vids 标记不支持单生静图、战报注入 genMode', () => {
+  assert.equal(muse.TEXT.policyRefusal.test("That image request was blocked by the image tool's safety check, so I couldn't generate it."), true);
+  assert.equal(muse.TEXT.policyRefusal.test('Content blocked by safety filter'), true);
+  const { byId } = require('../electron/platforms');
+  assert.equal(byId('vids').supportsImage, false);
+  assert.equal(byId('vids').supportsVideo, true);
+  const { buildBriefing } = require('../electron/commanderProtocol');
+  const bT2v = buildBriefing({ pools: [], accounts: [], projects: [], genMode: 't2v' });
+  assert.match(bT2v, /文生视频/);
+  const bI2v = buildBriefing({ pools: [], accounts: [], projects: [], genMode: 'i2v' });
+  assert.match(bI2v, /图生视频/);
+});

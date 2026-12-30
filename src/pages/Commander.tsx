@@ -538,6 +538,42 @@ export default function Commander({
                 })}
               </div>
 
+              {/* 极简 3 档生成模式（自动 / ✍️ 文生视频 / 🖼️ 图生视频）：代码级强约束，防队长误判 */}
+              <div
+                className="seg"
+                style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1.15fr 1.15fr', padding: '.14rem' }}
+                title="控制视频生产方式：自动（听剧本/队长）｜文生视频（跳过生图直拍+尾帧接力）｜图生视频（强制先出首帧图定妆再转视频）"
+              >
+                {([
+                  { id: 'auto', label: '🤖 自动', tip: '自动按剧本与对话决定（锁 Google Vids 无图时自动直拍文生视频）' },
+                  { id: 't2v', label: '✍️ 文生视频', tip: '代码级强制跳过生首帧图，直接用视频词让 Vids / Flow / Muse 拍视频（多镜自动尾帧接力）' },
+                  { id: 'i2v', label: '🖼️ 图生视频', tip: '代码级强制走图生视频（传了本地图直接图生；无图则先出首帧图查脸定妆再转视频）' },
+                ] as const).map((m) => {
+                  const active = (s.settings.genMode || 'auto') === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={active ? 'on' : ''}
+                      style={{ fontSize: '.74rem', padding: '.26rem .2rem', textAlign: 'center' }}
+                      title={m.tip}
+                      onClick={async () => {
+                        await window.hive.setSettings({ genMode: m.id });
+                        setMsg(`🎬 已切换生成模式：${m.label}（${m.tip}）`);
+                        window.hive.logsAdd('info', 'system', `已切换视频生成模式为：${m.label}`).catch(() => {});
+                      }}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {s.settings.lockedPlatform === 'vids' && s.settings.genMode === 'i2v' && (
+                <div style={{ fontSize: '.72rem', color: 'var(--warn)', lineHeight: 1.4, padding: '.28rem .45rem', borderRadius: '.45rem', background: 'rgba(255,194,71,.1)' }}>
+                  ⚠️ Google Vids 不支持单独生首帧图：请传本地图、点上方「自由」先用 Flow 生图，或改选「✍️ 文生视频」。
+                </div>
+              )}
+
               {/* 运镜预设胶囊（选定后自动同步给队长、补进视频英文提示词并写入 AI 审片验收标准） */}
               {(() => {
                 const curMotion = motionList.find((m) => m.id === (s.settings.motionPreset || ''));
@@ -721,7 +757,30 @@ export default function Commander({
                   {s.accounts.length === 0 ? (
                     <div className="muted" style={{ padding: '1.5rem .5rem', textAlign: 'center', fontSize: '.8rem' }}>暂无队员账号，请到下方「账号管理」添加。</div>
                   ) : (
-                    s.accounts.map((a) => {
+                    [...s.accounts]
+                      .sort((a, b) => {
+                        const locked = s.settings.lockedPlatform || '';
+                        const rank = (x: AppState['accounts'][number]) => {
+                          const qLock = !!(x.quotaExhaustedUntil && x.quotaExhaustedUntil > now);
+                          const cooling = !!(x.cooldownUntil && x.cooldownUntil > now);
+                          if (x.busy) return 0;                                   // 1. 正在干活：永远浮在最顶
+                          if (x.enabled && x.loggedIn && !cooling && !qLock && x.credits > 0) {
+                            return locked && x.platform === locked ? 1 : 2;       // 2. 健康待命（锁定平台优先）
+                          }
+                          if (x.enabled && x.loggedIn && x.needsAttention) return 3; // 3. 待人工验证
+                          if (x.enabled && x.loggedIn && !cooling && !qLock) return 4; // 4. 在线但暂余 0 额
+                          if (x.enabled && cooling && !qLock) return 5;           // 5. 临时冷却
+                          if (x.enabled && qLock) return 6;                       // 6. 额度已满休眠
+                          if (x.enabled && !x.loggedIn) return 7;                 // 7. 未登录
+                          return 8;                                               // 8. 已停用沉底
+                        };
+                        const ra = rank(a);
+                        const rb = rank(b);
+                        if (ra !== rb) return ra - rb;
+                        if (a.busy && b.busy) return (b.busySince || 0) - (a.busySince || 0);
+                        return (b.lastActiveAt || 0) - (a.lastActiveAt || 0) || (b.credits || 0) - (a.credits || 0);
+                      })
+                      .map((a) => {
                       const platName = plats.find((p) => p.id === a.platform)?.name || a.platform;
                       const runSec = a.busy && a.busySince ? Math.max(1, Math.round((now - a.busySince) / 1000)) : 0;
                       const idleMin = !a.busy && a.lastActiveAt ? Math.max(0, Math.round((now - a.lastActiveAt) / 60000)) : 0;

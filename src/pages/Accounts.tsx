@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { Account, AppState, Platform } from '../types';
+import type { Account, AppState, BrowserEngineInfo, Platform } from '../types';
 import PlatformLogo from '../components/PlatformLogo';
 
 const AVATAR_GRADIENTS = [
@@ -56,27 +56,35 @@ function parseBulkEmails(raw: string): { email: string; displayName: string }[] 
   return out;
 }
 
-function formatQuota(a: Account, p?: Platform) {
+function formatQuotaParts(a: Account, p?: Platform): { main: string; sub: string; pct: number } {
   const q = a.quota;
   const unit = p?.quotaUnit || '积分';
-  if (!p?.adapterReady) return `默认额度 ${a.credits} ${unit}（待联调）`;
+  const maxCap = p?.id === 'muse' ? 100 : p?.id === 'vids' ? 500 : p?.id === 'flow' ? 1000 : p?.id === 'dreamina' ? 500 : p?.id === 'gemini' ? 20 : p?.id === 'chatgpt' ? 10 : 10;
+  const pct = Math.max(0, Math.min(100, Math.round(((a.credits || 0) / Math.max(1, maxCap)) * 100)));
+  if (!p?.adapterReady) return { main: `默认 ${a.credits} ${unit}`, sub: '待联调', pct };
   if (a.platform === 'vids' && q && typeof q.remainingSec === 'number') {
-    return `还剩 ${q.remainingSec} 秒（约 ${Math.floor(q.remainingSec / 10)} 条 10s 短片）`;
+    return { main: `还剩 ${q.remainingSec} 秒`, sub: `约 ${Math.floor(q.remainingSec / 10)} 条 10s 短片`, pct: Math.min(100, Math.round((q.remainingSec / 500) * 100)) };
   }
   if (a.platform === 'flow' && q && typeof q.remainingCredits === 'number') {
-    return `剩余 ${q.remainingCredits} 点${q.resetsOn ? ` · 重置 ${q.resetsOn}` : ''}`;
+    return { main: `剩余 ${q.remainingCredits} 点`, sub: q.resetsOn ? `重置 ${q.resetsOn}` : 'Google Flow 点数', pct: Math.min(100, Math.round((q.remainingCredits / Math.max(50, q.remainingCredits > 100 ? 1000 : 100)) * 100)) };
   }
   if ((a.platform === 'dreamina' || a.platform === 'vidu') && q && typeof q.remainingCredits === 'number') {
-    return `剩余 ${q.remainingCredits} 积分`;
+    return { main: `剩余 ${q.remainingCredits} 积分`, sub: q.plan || p.name, pct };
   }
   if ((a.platform === 'gemini' || a.platform === 'chatgpt' || a.platform === 'dola') && q && q.remainingLabel) {
-    return q.remainingLabel;
+    return { main: q.remainingLabel, sub: q.plan || p.name, pct };
   }
-  if (!q || q.usedPercent === undefined || q.usedPercent === null) return `预估剩余 ${a.credits} ${unit}`;
-  const parts = [`本周已用 ${q.usedPercent}%`];
-  if (q.resetsOn) parts.push(`重置 ${q.resetsOn}`);
-  if (q.additional && q.additional.remainingLabel) parts.push(`额外：${q.additional.remainingLabel}`);
-  return parts.join(' · ');
+  if (!q || q.usedPercent === undefined || q.usedPercent === null) {
+    return { main: `预估剩余 ${a.credits} ${unit}`, sub: '点右侧「测额度」刷新实时余额', pct };
+  }
+  const subParts: string[] = [];
+  if (q.resetsOn) subParts.push(`重置 ${q.resetsOn}`);
+  if (q.additional && q.additional.remainingLabel) subParts.push(`额外：${q.additional.remainingLabel}`);
+  return {
+    main: `本周已用 ${q.usedPercent}%`,
+    sub: subParts.join(' · ') || (q.plan || '免费版'),
+    pct: Math.max(0, Math.min(100, 100 - q.usedPercent)),
+  };
 }
 
 const FLOW_MODEL_PRESETS = [
@@ -98,7 +106,12 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
   const [editing, setEditing] = useState<Account | null>(null);
-  const [ef, setEf] = useState({ email: '', displayName: '', proxy: '', totp: '', clearTotp: false, flowModelPreset: '', flowModelCustom: '', flowProject: '', geminiAllowVideo: false });
+  const [ef, setEf] = useState({ email: '', displayName: '', proxy: '', totp: '', clearTotp: false, flowModelPreset: '', flowModelCustom: '', flowProject: '', geminiAllowVideo: false, engineOverride: '' as '' | 'chrome' | 'builtin' });
+  const [engInfo, setEngInfo] = useState<BrowserEngineInfo | null>(null);
+  const [loginPickAcc, setLoginPickAcc] = useState<Account | null>(null);
+  const [pendingLoginIds, setPendingLoginIds] = useState<Record<string, boolean>>({});
+  const [finishingLoginId, setFinishingLoginId] = useState<string | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
 
   // 批量添加表单默认在无账号时自动展开，有账号时可一键展开
   const [showAddForm, setShowAddForm] = useState(s.accounts.length === 0);
@@ -119,6 +132,23 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
       if (info.browsers[0]) setBrowserId(info.browsers[0].id);
     }).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    window.hive.browserEngineInfo().then(setEngInfo).catch(() => {});
+  }, [s.settings.browserEngine, s.settings.chromeBrowserId]);
+
+  // 账号自动上线后清掉「待确认登录完成」按钮状态
+  useEffect(() => {
+    setPendingLoginIds((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of Object.keys(next)) {
+        const acc = s.accounts.find((x) => x.id === id);
+        if (!acc || acc.loggedIn) { delete next[id]; changed = true; }
+      }
+      return changed ? next : prev;
+    });
+  }, [s.accounts]);
 
   const parsedEntries = useMemo(() => parseBulkEmails(bulkText), [bulkText]);
   const curPlat = plats.find((x) => x.id === addPlat);
@@ -185,6 +215,60 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
     } finally { setCheckingAll(false); }
   };
 
+  const effectiveEngine = (a: Account): 'chrome' | 'builtin' => {
+    if (a.engineOverride === 'chrome' || a.engineOverride === 'builtin') {
+      return a.engineOverride === 'chrome' && engInfo && !engInfo.chromeAvailable ? 'builtin' : a.engineOverride;
+    }
+    if (a.sessionEngine === 'chrome' || a.sessionEngine === 'builtin') {
+      return a.sessionEngine === 'chrome' && engInfo && !engInfo.chromeAvailable ? 'builtin' : a.sessionEngine;
+    }
+    return a.loggedIn ? 'builtin' : (engInfo?.active || 'builtin');
+  };
+
+  const launchLoginWithEngine = async (a: Account, chosenEngine?: 'chrome' | 'builtin') => {
+    setLoginPickAcc(null);
+    try {
+      const r = await window.hive.loginAccount(a.id, chosenEngine);
+      if (r && r.mode === 'chrome_pure_login') {
+        setPendingLoginIds((p) => ({ ...p, [a.id]: true }));
+        flash(`🌐 已启动正版 ${r.browserName || 'Chrome'} 独立隔离窗口（不碰你的私人浏览器）。登录完直接关闭该 Chrome 窗口即自动上线，或点右侧「✅ 我已登完」立即识别！`);
+      } else if (r && r.mode === 'chrome_worker_shown') {
+        flash(`🌐 已把正在干活的正版 ${r.browserName || 'Chrome'} 队员窗口拉回屏幕中央，可直接查看进度或人工过验证！`);
+      }
+    } catch (e: any) {
+      flash('❌ 打开登录窗口失败：' + String(e?.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''));
+    }
+  };
+
+  const handleLoginClick = async (a: Account) => {
+    // 未登录的新号/掉线号：弹出清晰二选一，让用户自由选择用「正版 Chrome」还是「内置浏览器」登录
+    if (!a.loggedIn) {
+      setLoginPickAcc(a);
+      return;
+    }
+    // 已在线的老号：直接按该号原归属引擎打开原窗口，绝不强迫重输账号密码！
+    await launchLoginWithEngine(a);
+  };
+
+  const handleFinishLogin = async (a: Account) => {
+    setFinishingLoginId(a.id);
+    try {
+      const r = await window.hive.finishAccountLogin(a.id);
+      setPendingLoginIds((p) => { const n = { ...p }; delete n[a.id]; return n; });
+      if (r && r.loggedIn) {
+        flash(`✅ 已识别 ${a.email} 登录上线并同步头像/额度！`);
+      } else if (r && r.error) {
+        flash(`⚠ 自动检测未通过：${r.error}`);
+      } else {
+        flash(`⚠ 尚未检测到 ${a.email} 完成登录（请确认网页已进入主界面后再关闭 Chrome 窗口）`);
+      }
+    } catch (e: any) {
+      flash('❌ 检测失败：' + String(e?.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''));
+    } finally {
+      setFinishingLoginId(null);
+    }
+  };
+
   const openEdit = (a: Account) => {
     setEditing(a);
     const savedModel = String(a.flowModel || '').trim();
@@ -199,6 +283,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
       flowModelCustom: isPreset ? '' : savedModel,
       flowProject: a.flowProject || '',
       geminiAllowVideo: !!a.geminiAllowVideo,
+      engineOverride: (a.engineOverride === 'chrome' || a.engineOverride === 'builtin') ? a.engineOverride : '',
     });
   };
 
@@ -208,6 +293,7 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
       email: ef.email.trim(),
       displayName: ef.displayName.trim(),
       proxy: ef.proxy.trim(),
+      engineOverride: ef.engineOverride,
     };
     if (editing.platform === 'flow') {
       patch.flowModel = (ef.flowModelPreset === '__custom__' ? ef.flowModelCustom : ef.flowModelPreset).trim();
@@ -233,43 +319,14 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
         </div>
       </div>
 
-      {/* 全 8 平台统一防风控护盾条 */}
-      <div
-        className="card"
-        style={{
-          padding: '.6rem .9rem',
-          marginBottom: '.85rem',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '.75rem',
-          flexWrap: 'wrap',
-          borderColor: 'rgba(61, 220, 151, .35)',
-        }}
-      >
-        <div style={{ fontSize: '.82rem', lineHeight: 1.5 }}>
-          <strong style={{ color: 'var(--ok)' }}>🛡️ 全 8 平台统一多号防风控已开启：</strong>
-          独立会话分区 · 纯净 Chrome UA（去 Electron 痕迹）· WebRTC 防漏真实 IP · 硬件指纹权限隔离 · 拟人点击与分段输入 · 同 IP / 同谷歌号串行错峰（5~12s）· 遇人机验证即刻停手
-        </div>
-        <label style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: '.4rem', fontSize: '.8rem', cursor: 'pointer', whiteSpace: 'nowrap' }}>
-          <input
-            type="checkbox"
-            style={{ width: 'auto' }}
-            checked={s.settings.sameIpStagger !== false}
-            onChange={(e) => window.hive.setSettings({ sameIpStagger: e.target.checked })}
-          />
-          <span>同 IP 串行错峰护号</span>
-        </label>
-      </div>
-
-      {/* 八大平台池实时额度概览卡 */}
-      <div className="grid g4" style={{ marginBottom: '1rem' }}>
+      {/* 八大平台池紧凑概览卡（不挤占首屏账号列表空间） */}
+      <div className="pool-grid">
         {plats.map((p) => {
           const list = s.accounts.filter((a) => a.platform === p.id);
           const ready = list.filter((a) => a.enabled && a.loggedIn && (!a.cooldownUntil || a.cooldownUntil <= Date.now())).length;
           const totalCredits = list.reduce((n, a) => n + (a.enabled ? a.credits : 0), 0);
           const maxCap = Math.max(1, list.length * (p.id === 'muse' ? 100 : p.id === 'vids' ? 500 : p.id === 'flow' ? 1000 : p.id === 'dreamina' ? 500 : p.id === 'gemini' ? 20 : p.id === 'chatgpt' ? 10 : 10));
-          const pct = list.length ? Math.min(100, Math.round((totalCredits / maxCap) * 100)) : 0;
+          const pctBar = list.length ? Math.min(100, Math.round((totalCredits / maxCap) * 100)) : 0;
           const sharedIpCounts = new Map<string, number>();
           for (const a of list) {
             if (!a.enabled) continue;
@@ -281,32 +338,29 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
           return (
             <div
               key={p.id}
-              className={`card stat ${active ? 'glow' : ''}`}
-              style={{ padding: '.8rem .95rem', cursor: 'pointer' }}
+              className={`pool-mini-card ${active ? 'on' : ''} ${list.length === 0 ? 'empty' : ''}`}
               onClick={() => { setPoolTab(active ? 'all' : p.id); setAddPlat(p.id); }}
+              title={maxSameIp >= 4 ? `${p.name}：${maxSameIp} 个启用账号共用同 IP（已自动串行错峰，建议配独立代理）` : `点击筛选 ${p.name} 账号池`}
             >
               <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap', gap: '.3rem' }}>
-                <span className="row" style={{ gap: '.4rem', flexWrap: 'nowrap', minWidth: 0 }}>
-                  <PlatformLogo id={p.id} size={18} />
-                  <strong style={{ fontSize: '.88rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</strong>
+                <span className="row" style={{ gap: '.36rem', flexWrap: 'nowrap', minWidth: 0 }}>
+                  <PlatformLogo id={p.id} size={16} />
+                  <strong style={{ fontSize: '.82rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</strong>
                 </span>
-                <span className={`tag ${ready > 0 ? 't-approved' : 't-queued'}`}>{ready}/{list.length} 可用</span>
-              </div>
-              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline', marginTop: '.35rem' }}>
-                <div className="big" style={{ fontSize: '1.4rem' }}>
-                  {totalCredits}<small> {p.quotaUnit || '积分'}</small>
-                </div>
-                <span className="muted" style={{ fontSize: '.72rem' }}>
-                  {p.supportsVideo === false ? '🖼️ 生图专池' : '🎬 图+视频'}
+                <span className={`tag ${ready > 0 ? 't-approved' : 't-queued'}`} style={{ fontSize: '.68rem', padding: '.05rem .38rem', flexShrink: 0 }}>
+                  {ready}/{list.length}
                 </span>
               </div>
-              {maxSameIp >= 4 && (
-                <div style={{ fontSize: '.72rem', color: 'var(--warn)', marginTop: '.25rem' }} title={`该平台有 ${maxSameIp} 个启用账号共用同一 IP，系统已自动串行错峰；建议超过 3 个号时为多余账号配置独立代理`}>
-                  ⚠ {maxSameIp} 号同 IP（已自动错峰 · 建议配独立代理）
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'nowrap', gap: '.3rem' }}>
+                <div className="pool-mini-num">
+                  {totalCredits}<small>{p.quotaUnit || '积分'}</small>
                 </div>
-              )}
-              <div className={`qbar ${pct <= 15 ? 'low' : pct <= 35 ? 'mid' : ''}`} style={{ marginTop: '.4rem' }}>
-                <i style={{ width: `${pct}%` }} />
+                <span className="muted" style={{ fontSize: '.69rem', whiteSpace: 'nowrap' }}>
+                  {maxSameIp >= 4 ? `⚠ ${maxSameIp}号同IP` : (p.supportsVideo === false ? '🖼️ 生图' : (p.supportsImage === false ? '🎬 视频' : '🎬 图+片'))}
+                </span>
+              </div>
+              <div className={`qbar ${pctBar <= 15 ? 'low' : pctBar <= 35 ? 'mid' : ''}`} style={{ height: '3px', marginTop: '.05rem' }}>
+                <i style={{ width: `${pctBar}%` }} />
               </div>
             </div>
           );
@@ -473,165 +527,171 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
           <button className="btn ghost sm" disabled={checkingAll || !visibleAccounts.length} onClick={checkPool}>{checkingAll ? '检测中…' : '🔄 刷新当前池额度'}</button>
         </div>
         {tip && <div className="note-box ok-t" style={{ marginBottom: '.75rem' }}>{tip}</div>}
-        <table>
-          <thead>
-            <tr>
-              <th>平台池</th>
-              <th>队员账号（头像 / 昵称 / 邮箱）</th>
-              <th>状态</th>
-              <th>剩余额度</th>
-              <th>代理</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleAccounts.map((a) => {
-              const p = plats.find((x) => x.id === a.platform);
-              const cool = Boolean(a.cooldownUntil && a.cooldownUntil > Date.now());
-              const coolMin = cool ? Math.max(1, Math.ceil(((a.cooldownUntil || 0) - Date.now()) / 60000)) : 0;
-              return (
-                <tr key={a.id}>
-                  <td>
-                    <div className="row" style={{ gap: '.38rem', flexWrap: 'nowrap' }}>
-                      <PlatformLogo id={a.platform} size={16} />
-                      <b>{p?.name || a.platform}</b>
-                    </div>
-                    {a.quota?.plan && <div className="muted" style={{ fontSize: '.78rem' }}>{a.quota.plan}</div>}
-                  </td>
-                  <td>
-                    <div className="row" style={{ gap: '.65rem', flexWrap: 'nowrap', alignItems: 'center' }}>
-                      {a.avatar ? (
-                        <img
-                          src={a.avatar}
-                          alt={a.displayName || a.email}
-                          style={{ width: '2.35rem', height: '2.35rem', borderRadius: '50%', objectFit: 'cover', flexShrink: 0, border: '1.5px solid var(--line)' }}
-                        />
-                      ) : (
-                        <div
-                          style={{
-                            width: '2.35rem', height: '2.35rem', borderRadius: '50%', flexShrink: 0,
-                            background: avatarGradient(a.email || a.id), color: '#fff',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            fontWeight: 700, fontSize: '.95rem', boxShadow: '0 2px 8px rgba(0,0,0,.14)',
-                          }}
-                        >
-                          {avatarInitial(a.displayName, a.email)}
-                        </div>
-                      )}
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 700, lineHeight: 1.25, wordBreak: 'break-all' }}>
-                          {a.displayName || a.email}
-                        </div>
-                        {a.displayName && (
-                          <div className="muted" style={{ fontSize: '.8rem', wordBreak: 'break-all' }}>{a.email}</div>
-                        )}
-                        {a.platform === 'flow' && (a.flowModel || a.flowProject) && (
-                          <div className="row" style={{ gap: '.3rem', marginTop: '.28rem', flexWrap: 'wrap' }}>
-                            {a.flowModel && (
-                              <span className="tag t-approved" style={{ fontSize: '.7rem' }} title={`固定视频模型：${a.flowModel}`}>
-                                🎛️ {a.flowModel}
-                              </span>
-                            )}
-                            {a.flowProject && (
-                              <span className="tag t-running" style={{ fontSize: '.7rem' }} title={`团队专属专案：${a.flowProject}`}>
-                                📌 {/^https?:\/\//i.test(a.flowProject) ? '专属专案直链' : a.flowProject}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                        {a.platform === 'gemini' && (
-                          <div className="row" style={{ gap: '.3rem', marginTop: '.28rem', flexWrap: 'wrap' }}>
-                            <span className="tag t-approved" style={{ fontSize: '.7rem' }}>
-                              {a.geminiAllowVideo ? '🎬 Pro 图+视频' : '🖼️ 生图专池'}
-                            </span>
-                          </div>
-                        )}
-                        {a.platform === 'chatgpt' && (
-                          <div className="row" style={{ gap: '.3rem', marginTop: '.28rem', flexWrap: 'wrap' }}>
-                            <span className="tag t-approved" style={{ fontSize: '.7rem' }}>
-                              🖼️ 免费/付费通用生图
-                            </span>
-                          </div>
-                        )}
+
+        <div className="acc-list">
+          {visibleAccounts.map((a) => {
+            const p = plats.find((x) => x.id === a.platform);
+            const cool = Boolean(a.cooldownUntil && a.cooldownUntil > Date.now());
+            const coolMin = cool ? Math.max(1, Math.ceil(((a.cooldownUntil || 0) - Date.now()) / 60000)) : 0;
+            const eng = effectiveEngine(a);
+            const qp = formatQuotaParts(a, p);
+            const stateClass = !a.enabled ? 'is-disabled' : a.busy ? 'is-busy' : cool ? 'is-cool' : !a.loggedIn ? 'is-offline' : '';
+
+            return (
+              <div key={a.id} className={`acc-card ${stateClass}`}>
+                {/* 左区：头像+平台角标 + 单行昵称/邮箱 + 状态/引擎/代理微标 */}
+                <div className="acc-identity">
+                  <div className="acc-avatar-wrap" title={`${p?.name || a.platform} · ${a.email}`}>
+                    {a.avatar ? (
+                      <img src={a.avatar} alt={a.displayName || a.email} className="acc-avatar-img" />
+                    ) : (
+                      <div className="acc-avatar-fallback" style={{ background: avatarGradient(a.email || a.id) }}>
+                        {avatarInitial(a.displayName, a.email)}
                       </div>
+                    )}
+                    <span className="acc-plat-badge" title={p?.name || a.platform}>
+                      <PlatformLogo id={a.platform} size={13} />
+                    </span>
+                  </div>
+
+                  <div className="acc-meta">
+                    <div className="acc-title-row">
+                      <span className="acc-name" title={a.displayName ? `${a.displayName} (${a.email})` : a.email}>
+                        {a.displayName || a.email}
+                      </span>
+                      {!a.enabled ? (
+                        <span className="tag t-queued" style={{ fontSize: '.68rem', flexShrink: 0 }}>已停用</span>
+                      ) : a.busy ? (
+                        <span className="tag t-running" style={{ fontSize: '.68rem', flexShrink: 0 }}>⚡ 工作中</span>
+                      ) : cool ? (
+                        <span className="tag t-failed" style={{ fontSize: '.68rem', flexShrink: 0 }}>⏳ 冷却 {coolMin}m</span>
+                      ) : a.loggedIn ? (
+                        <span className="tag t-approved" style={{ fontSize: '.68rem', flexShrink: 0 }}>● 在线</span>
+                      ) : (
+                        <span className="tag t-failed" style={{ fontSize: '.68rem', flexShrink: 0 }}>● 待登录</span>
+                      )}
                     </div>
-                  </td>
-                  <td>
-                    {!a.enabled ? (
-                      <span className="muted">已停用</span>
-                    ) : cool ? (
-                      <span className="bad-t">冷却中({coolMin}m)</span>
-                    ) : a.loggedIn ? (
-                      <span className="ok-t">● 在线</span>
-                    ) : (
-                      <span className="bad-t">● 待登录</span>
-                    )}
-                    {a.busy && <div className="muted" style={{ fontSize: '.78rem' }}>工作中…</div>}
-                  </td>
-                  <td>
-                    <div>{formatQuota(a, p)}</div>
-                    {p?.adapterReady && a.quota?.error && <div className="bad-t" style={{ fontSize: '.8rem' }}>{a.quota.error}</div>}
-                  </td>
-                  <td className="muted" style={{ fontSize: '.8rem' }}>
-                    {a.proxy ? (
-                      <span style={{ color: 'var(--ok)' }} title={`独立代理：${a.proxy}（与其他代理号互不关联、支持并行）`}>🟢 独立代理</span>
-                    ) : (
-                      <span title="使用本机系统代理 / VPN；同平台多号共用时已自动开启 5~12s 串行错峰护号">🟡 系统代理·错峰</span>
-                    )}
-                  </td>
-                  <td>
-                    <div className="row" style={{ gap: '.35rem', flexWrap: 'wrap' }}>
-                      <button
-                        className={`btn sm ${a.loggedIn ? 'ghost' : ''}`}
-                        onClick={() => window.hive.loginAccount(a.id)}
-                      >
-                        {a.loggedIn ? '🌐 窗口' : '🔑 登录'}
-                      </button>
-                      {cool && (
-                        <button className="btn ok sm" onClick={async () => { await window.hive.clearCooldown(a.id); flash(`🔓 已解除 ${a.email} 的冷却休眠`); }}>
-                          🔓 解封
-                        </button>
+
+                    <div className="acc-sub-row">
+                      {a.displayName && (
+                        <span className="acc-email-sub" title={a.email}>{a.email}</span>
                       )}
-                      {p?.adapterReady && (
-                        <button className="btn ghost sm" disabled={checkingId === a.id} onClick={() => checkOne(a)}>
-                          {checkingId === a.id ? '读取中…' : '📊 测额度'}
-                        </button>
-                      )}
-                      {(a.platform === 'vids' || a.platform === 'flow' || a.platform === 'gemini') && (
-                        <button
-                          className="btn ghost sm"
-                          title="同一个 Google 账号共享登录态，一键打通 Flow + Vids + Gemini 三个平台池（登一次 3 边全通，额度各自独立）"
-                          onClick={async () => {
-                            const r = await window.hive.cloneGoogleAccount(a.id);
-                            const createdNames = (r.created || []).map((c) => (c.platform === 'flow' ? 'Google Flow' : c.platform === 'vids' ? 'Google Vids' : 'Gemini')).join('、');
-                            flash(r.existed
-                              ? `ℹ️ ${a.email} 已在 Flow / Vids / Gemini 三个谷歌池全部打通！`
-                              : `✅ 已将 ${a.email} 一键打通同步到【${createdNames}】（1 登 3 通免重复登录，各池额度独立计算）`);
-                          }}
+                      <span className="acc-chip">{p?.name || a.platform}{a.quota?.plan && a.quota.plan !== (p?.name || a.platform) ? ` · ${a.quota.plan}` : ''}</span>
+                      {a.loggedIn && (
+                        <span
+                          className={`acc-chip ${eng === 'chrome' ? 'ok' : ''}`}
+                          title={eng === 'chrome' ? '归属正版 Chrome 独立隔离资料夹' : '归属内置浏览器独立分区（免重登）'}
                         >
-                          🔗 一键3通(谷歌)
-                        </button>
+                          {eng === 'chrome' ? '🌐 Chrome' : '📦 内置'}
+                        </span>
                       )}
-                      {a.hasTotp && (
-                        <button className="btn ghost sm" onClick={() => copyTotp(a)}>🔢 2FA码</button>
+                      <span
+                        className={`acc-chip ${a.proxy ? 'ok' : ''}`}
+                        title={a.proxy ? `独立代理：${a.proxy}` : '走系统代理 / VPN（已自动开启 5~12s 同 IP 错峰）'}
+                      >
+                        {a.proxy ? '🟢 独立代理' : '🟡 错峰'}
+                      </span>
+                      {a.platform === 'flow' && a.flowModel && (
+                        <span className="acc-chip accent" title={`固定视频模型：${a.flowModel}`}>🎛️ {a.flowModel}</span>
                       )}
-                      <button className="btn ghost sm" onClick={() => openEdit(a)}>✏️ 编辑</button>
-                      <button className="btn ghost sm" onClick={() => window.hive.updateAccount(a.id, { enabled: !a.enabled })}>{a.enabled ? '停用' : '启用'}</button>
-                      <button className="btn ghost sm" onClick={() => confirm('删除该账号？') && window.hive.removeAccount(a.id)}>删除</button>
+                      {a.platform === 'flow' && a.flowProject && (
+                        <span className="acc-chip accent" title={`团队专属专案：${a.flowProject}`}>
+                          📌 {/^https?:\/\//i.test(a.flowProject) ? '专属专案' : a.flowProject}
+                        </span>
+                      )}
+                      {a.platform === 'gemini' && (
+                        <span className="acc-chip accent">{a.geminiAllowVideo ? '🎬 Pro 图+片' : '🖼️ 生图专池'}</span>
+                      )}
                     </div>
-                  </td>
-                </tr>
-              );
-            })}
-            {visibleAccounts.length === 0 && (
-              <tr>
-                <td colSpan={6} className="muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
-                  当前平台池还没有账号，点上方「＋ 批量添加队员」一次粘贴多个邮箱即可开工！
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+                  </div>
+                </div>
+
+                {/* 中区：清晰额度读数 + 4px 进度条 + 报错提示 */}
+                <div className="acc-quota">
+                  <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline', gap: '.4rem', flexWrap: 'nowrap' }}>
+                    <span className="acc-quota-main">{qp.main}</span>
+                    {qp.sub && <span className="acc-quota-sub" style={{ textAlign: 'right' }}>{qp.sub}</span>}
+                  </div>
+                  <div className={`qbar ${qp.pct <= 15 ? 'low' : qp.pct <= 35 ? 'mid' : ''}`} style={{ height: '4px' }}>
+                    <i style={{ width: `${qp.pct}%` }} />
+                  </div>
+                  {p?.adapterReady && a.quota?.error && (
+                    <div className="acc-quota-err" title={a.quota.error}>{a.quota.error}</div>
+                  )}
+                </div>
+
+                {/* 右区：高频主操作 + 整齐轻量次操作 */}
+                <div className="acc-actions">
+                  <button
+                    className={`btn sm ${a.loggedIn ? 'ghost' : ''}`}
+                    onClick={() => handleLoginClick(a)}
+                  >
+                    {a.loggedIn ? '🌐 窗口' : '🔑 登录'}
+                  </button>
+                  {pendingLoginIds[a.id] && !a.loggedIn && (
+                    <button
+                      className="btn ok sm"
+                      disabled={finishingLoginId === a.id}
+                      onClick={() => handleFinishLogin(a)}
+                      title="如果你已在正版 Chrome 中登录完成，点此立即收窗并识别上线"
+                    >
+                      {finishingLoginId === a.id ? '⏳ 识别中…' : '✅ 我已登完'}
+                    </button>
+                  )}
+                  {cool && (
+                    <button className="btn ok sm" onClick={async () => { await window.hive.clearCooldown(a.id); flash(`🔓 已解除 ${a.email} 的冷却休眠`); }}>
+                      🔓 解封
+                    </button>
+                  )}
+                  {p?.adapterReady && (
+                    <button className="btn ghost sm" disabled={checkingId === a.id} onClick={() => checkOne(a)}>
+                      {checkingId === a.id ? '读取中…' : '📊 测额度'}
+                    </button>
+                  )}
+                  <span className="acc-act-divider" />
+                  {(a.platform === 'vids' || a.platform === 'flow' || a.platform === 'gemini') && (
+                    <button
+                      className="acc-ico-act"
+                      title="一键打通同步到 Google Flow / Vids / Gemini 三个池（1 登 3 通免重登）"
+                      onClick={async () => {
+                        const r = await window.hive.cloneGoogleAccount(a.id);
+                        const createdNames = (r.created || []).map((c) => (c.platform === 'flow' ? 'Google Flow' : c.platform === 'vids' ? 'Google Vids' : 'Gemini')).join('、');
+                        flash(r.existed
+                          ? `ℹ️ ${a.email} 已在 Flow / Vids / Gemini 三个谷歌池全部打通！`
+                          : `✅ 已将 ${a.email} 一键打通同步到【${createdNames}】（1 登 3 通免重复登录，各池额度独立计算）`);
+                      }}
+                    >
+                      🔗 3通
+                    </button>
+                  )}
+                  {a.hasTotp && (
+                    <button className="acc-ico-act" title="复制 6 位 2FA 动态码" onClick={() => copyTotp(a)}>🔢 2FA</button>
+                  )}
+                  <button className="acc-ico-act" title="编辑账号 / 切换引擎 / 清该号缓存" onClick={() => openEdit(a)}>✏️</button>
+                  <button
+                    className="acc-ico-act"
+                    title={a.enabled ? '暂停使用该账号' : '重新启用该账号'}
+                    onClick={() => window.hive.updateAccount(a.id, { enabled: !a.enabled })}
+                  >
+                    {a.enabled ? '停用' : '启用'}
+                  </button>
+                  <button
+                    className="acc-ico-act danger"
+                    title="删除该账号并清理其专属缓存"
+                    onClick={() => confirm('删除该账号？') && window.hive.removeAccount(a.id)}
+                  >
+                    🗑️
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          {visibleAccounts.length === 0 && (
+            <div className="muted" style={{ textAlign: 'center', padding: '2rem 1rem', borderRadius: '.8rem', background: 'var(--surface)', border: '1px dashed var(--line)' }}>
+              当前平台池还没有账号，点右上角「＋ 批量添加队员」一次粘贴多个邮箱即可开工！
+            </div>
+          )}
+        </div>
       </div>
 
       {editing && (
@@ -644,6 +704,15 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
             <input value={ef.email} onChange={(e) => setEf({ ...ef, email: e.target.value })} />
             <label>独立代理（留空则默认走系统代理 / VPN）</label>
             <input value={ef.proxy} placeholder="例：http://127.0.0.1:7891 或 socks5://127.0.0.1:1080" onChange={(e) => setEf({ ...ef, proxy: e.target.value })} />
+            <label>浏览器引擎偏好（当前归属：{effectiveEngine(editing) === 'chrome' ? `🌐 正版 ${engInfo?.chromeName || 'Chrome'}` : '📦 内置浏览器引擎'}）</label>
+            <select
+              value={ef.engineOverride}
+              onChange={(e) => setEf({ ...ef, engineOverride: e.target.value as '' | 'chrome' | 'builtin' })}
+            >
+              <option value="">保持本号已登录引擎（默认：{editing.sessionEngine === 'chrome' ? '🌐 正版 Chrome' : editing.sessionEngine === 'builtin' ? '📦 内置浏览器' : '跟随新号设置'}）</option>
+              <option value="chrome">🌐 切换为正版 Chrome 引擎（适合谷歌/高风控号，切换后需在 Chrome 中登录一次）</option>
+              <option value="builtin">📦 切换为内置浏览器引擎（保留旧会话 / 纯后台隐身）</option>
+            </select>
             {editing.platform === 'flow' && (
               <div style={{ marginTop: '.75rem', padding: '.7rem .8rem', borderRadius: '.65rem', background: 'var(--bg)', border: '1px solid var(--line)' }}>
                 <div style={{ fontWeight: 700, fontSize: '.86rem', marginBottom: '.35rem' }}>🎛️ Google Flow 账号专属配置</div>
@@ -703,9 +772,85 @@ export default function Accounts({ s, plats }: { s: AppState; plats: Platform[] 
                 </label>
               )}
             </details>
-            <div className="row" style={{ marginTop: '1rem' }}>
-              <button className="btn" onClick={saveEdit}>保存修改</button>
-              <button className="btn ghost" onClick={() => setEditing(null)}>取消</button>
+            <div className="row" style={{ marginTop: '1rem', justifyContent: 'space-between', flexWrap: 'wrap', gap: '.5rem' }}>
+              <div className="row" style={{ gap: '.5rem' }}>
+                <button className="btn" onClick={saveEdit}>保存修改</button>
+                <button className="btn ghost" onClick={() => setEditing(null)}>取消</button>
+              </div>
+              <button
+                className="btn ghost sm"
+                disabled={clearingCache}
+                title="仅清除本账号在 ClipHive 内的独立隔离登录缓存（100% 不影响你的私人 Chrome）"
+                onClick={async () => {
+                  if (!editing) return;
+                  if (!confirm(`确定清空 ${editing.email} 的独立登录缓存并重置登录状态？（仅清此队员隔离目录，绝不影响你的私人浏览器）`)) return;
+                  setClearingCache(true);
+                  try {
+                    await window.hive.clearAccountCache(editing.id);
+                    setEditing(null);
+                    flash(`🧹 已清空 ${editing.email} 的独立登录缓存，请重新点「🔑 登录」`);
+                  } catch (e: any) {
+                    flash('❌ 清除缓存失败：' + String(e?.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''));
+                  } finally {
+                    setClearingCache(false);
+                  }
+                }}
+              >
+                {clearingCache ? '清理中…' : '🧹 清该号登录缓存'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {loginPickAcc && (
+        <div className="modal" onClick={() => setLoginPickAcc(null)}>
+          <div className="card" style={{ width: 'min(32rem, 92vw)', padding: '1.25rem 1.35rem' }} onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '.35rem' }}>
+              <h3 style={{ margin: 0, fontSize: '1.05rem' }}>🔑 选择登录浏览器引擎</h3>
+              <span className="tag t-queued" style={{ fontSize: '.74rem' }}>{loginPickAcc.displayName || loginPickAcc.email}</span>
+            </div>
+            <div className="muted" style={{ fontSize: '.82rem', lineHeight: 1.5, marginBottom: '.95rem' }}>
+              登录后本账号将自动记住你选择的引擎，后续干活与测额度自动匹配，与已登录老号互不干扰。
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '.7rem' }}>
+              <button
+                type="button"
+                className={`engine-pick-card${engInfo?.chromeAvailable ? ' recommended' : ''}`}
+                disabled={!engInfo?.chromeAvailable}
+                onClick={() => launchLoginWithEngine(loginPickAcc, 'chrome')}
+              >
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '.5rem', marginBottom: '.35rem', flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: '.94rem', color: engInfo?.chromeAvailable ? 'var(--ok)' : 'var(--text)' }}>
+                    🌐 正版 {engInfo?.chromeName || 'Google Chrome'} 登录（推荐）
+                  </strong>
+                  <span className={`tag ${engInfo?.chromeAvailable ? 't-approved' : 't-queued'}`} style={{ fontSize: '.72rem' }}>
+                    {engInfo?.chromeAvailable ? '100% 过谷歌安全校验' : '未检测到 Chrome'}
+                  </span>
+                </div>
+                <div className="muted" style={{ fontSize: '.79rem', lineHeight: 1.52, whiteSpace: 'normal' }}>
+                  {engInfo?.chromeAvailable
+                    ? '使用 ClipHive 专属隔离资料夹启动本机正版 Chrome（100% 不碰你的私人/工作 Chrome）；登录阶段零注入防拦截，登完直接关窗即自动上线。'
+                    : '当前电脑尚未安装 Chrome / Edge / Brave，请先安装或选择下方内置浏览器引擎。'}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="engine-pick-card"
+                onClick={() => launchLoginWithEngine(loginPickAcc, 'builtin')}
+              >
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '.5rem', marginBottom: '.35rem', flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: '.94rem' }}>📦 内置浏览器引擎登录</strong>
+                  <span className="tag t-queued" style={{ fontSize: '.72rem' }}>纯后台隐身 · 零依赖</span>
+                </div>
+                <div className="muted" style={{ fontSize: '.79rem', lineHeight: 1.52, whiteSpace: 'normal' }}>
+                  在软件自带的独立分区窗口内登录，干活时完全后台隐藏不占任务栏/Dock 图标（适合 Muse / Dreamina / Vidu / Dola 等平台）。
+                </div>
+              </button>
+            </div>
+            <div className="row" style={{ marginTop: '1rem', justifyContent: 'flex-end' }}>
+              <button className="btn ghost sm" onClick={() => setLoginPickAcc(null)}>取消</button>
             </div>
           </div>
         </div>

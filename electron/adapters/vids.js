@@ -108,7 +108,7 @@ async function waitEditorReady(page, timeoutMs = 45000, email = '') {
     }
     const st = await page.eval(`(() => {
       const rail = document.querySelector(${JSON.stringify(SEL.railBtn)})
-        || Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => /AI\s*(?:影片|短片|视频|video)|veo|generate\s*video/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')));
+        || Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => /AI\\s*(?:影片|短片|视频|video)|veo|generate\\s*video/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || '')));
       const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)});
       const loginForm = document.querySelector('input[type="email"], input[type="password"], input#identifierId');
       return {
@@ -134,15 +134,39 @@ function matchVidsAspectLabel(label, aspectRatio = '9:16') {
   return landscapeRe.test(s) && !portraitRe.test(s);
 }
 
-/** 自动处理 Google Vids 新建文档时弹出的「讓我們開始創作吧」引导弹窗（选画幅并点「製作 AI 影片」或关闭弹窗，避免遮挡右侧 AI 面板） */
+/** 自动处理 Google Vids 新号首次「智能功能 / Gemini」开启弹窗 + 新建文档「讓我們開始創作吧」引导弹窗，避免遮挡右侧 AI 面板 */
 async function dismissWelcomeModal(page, aspectRatio = '9:16') {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     const step = await page.eval(`((portrait) => {
-      const dlgs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter((d) => {
+      const dlgs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal-dialog')).filter((d) => {
         const r = d.getBoundingClientRect();
-        return r.width > 300 && r.height > 200;
+        return r.width > 240 && r.height > 140;
       });
-      const dlg = dlgs.find((d) => /開始創作|开始创作|製作\\s*AI|制作\\s*AI|空白影片|空白视频|start creating|create.*video|blank video/i.test(d.innerText || ''));
+
+      // 0. 新谷歌号首次进入 Google Vids 时弹出的「如需使用 Gemini，请在 Google Workspace 中开启智能功能」弹窗：必须点「开启 / Turn on」才能解锁 AI 影片面板！
+      const smartRe = /如需使用\\s*Gemini|开启智能功能|開啟智慧功能|智能功能|智慧功能|smart\\s*features|Gemini\\s*for\\s*Workspace|使用您的(?:数据|資料)/i;
+      const enableRe = /^(?:开启|開啟|启用|啟用|打开|打開|允许|允許|接受|同意|确认|確認|保存|儲存|继续|繼續|下一步|知道了|完成|turn\\s*on|enable|allow|accept|continue|next|save|got\\s*it|done)$/i;
+      const smartDlg = dlgs.find((d) => smartRe.test(d.innerText || ''));
+      const smartScope = smartDlg || (smartRe.test((document.body && document.body.innerText) || '') ? document : null);
+      if (smartScope) {
+        const enableBtns = Array.from(smartScope.querySelectorAll('button, [role="button"]')).filter((b) => {
+          const r = b.getBoundingClientRect();
+          const t = (b.innerText || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+          return r.width > 20 && r.height > 16 && r.top > 120 && enableRe.test(t);
+        });
+        // 若存在多个按钮，优先选靠右下角的主确认按钮（例如「不用了」「开启」里的「开启」）
+        enableBtns.sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          return (rb.left + rb.top) - (ra.left + ra.top);
+        });
+        if (enableBtns[0]) {
+          const r = enableBtns[0].getBoundingClientRect();
+          return { kind: 'smart_enable', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        }
+      }
+
+      const dlg = dlgs.find((d) => /開始創作|开始创作|开始创建|開始創建|製作\\s*AI|制作\\s*AI|空白影片|空白视频|start creating|create.*video|blank video/i.test(d.innerText || ''));
       if (!dlg) return null;
 
       // 1. 先选好 直向(9:16) 或 橫向(16:9)（兼容带括号比例或多行文本，如「直向 9:16」「Portrait (9:16)」）
@@ -166,12 +190,23 @@ async function dismissWelcomeModal(page, aspectRatio = '9:16') {
         return { kind: 'ratio', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
       }
 
-      // 2. 优先点「製作 AI 影片 / Create AI video」卡片（一步直达 AI 短片面板！）
-      const aiCard = Array.from(dlg.querySelectorAll('button, [role="button"], a, div')).find((el) => {
+      // 2. 优先点「製作 AI 影片 / 制作 AI 视频 / Create AI video」卡片（一步直达 AI 短片面板！优先选按钮与最内层卡片）
+      const aiCardRe = /製作\\s*AI\\s*影片|制作\\s*AI\\s*视频|create\\s*(?:an\\s*)?ai\\s*video/i;
+      const aiExclRe = /編輯影片|编辑视频|虛擬化身|虚拟化身|虚拟形象|虛擬形象|avatar/i;
+      const aiCards = Array.from(dlg.querySelectorAll('button, [role="button"], a, div')).filter((el) => {
         const r = el.getBoundingClientRect();
-        const t = (el.innerText || '').trim();
-        return r.width > 80 && r.width < 360 && r.height > 60 && r.height < 320 && /製作\s*AI\s*影片|制作\s*AI\s*视频|create\s*(?:an\s*)?ai\s*video/i.test(t) && !/編輯影片|编辑视频|虛擬化身|虚拟化身/.test(t);
+        const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+        return r.width > 80 && r.width < 420 && r.height > 50 && r.height < 340 && t.length <= 160 && aiCardRe.test(t) && !aiExclRe.test(t);
       });
+      aiCards.sort((a, b) => {
+        const aBtn = (a.tagName === 'BUTTON' || a.getAttribute('role') === 'button') ? 0 : 1;
+        const bBtn = (b.tagName === 'BUTTON' || b.getAttribute('role') === 'button') ? 0 : 1;
+        if (aBtn !== bBtn) return aBtn - bBtn;
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        return (ra.width * ra.height) - (rb.width * rb.height);
+      });
+      const aiCard = aiCards[0] || null;
       if (aiCard) {
         const r = aiCard.getBoundingClientRect();
         return { kind: 'ai_card', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
@@ -196,7 +231,7 @@ async function dismissWelcomeModal(page, aspectRatio = '9:16') {
     } else {
       await page.clickAt(step.x, step.y);
     }
-    await sleep(900);
+    await sleep(step.kind === 'smart_enable' ? 2200 : 900);
     if (step.kind === 'ai_card' || step.kind === 'close') break;
   }
 }
@@ -207,18 +242,28 @@ async function ensureAiSidebarOpen(page, aspectRatio = '9:16') {
   for (let attempt = 0; attempt < 15; attempt++) {
     if (attempt === 2 || attempt === 6) await dismissWelcomeModal(page, aspectRatio);
     const info = await page.eval(`(() => {
+      // 若欢迎引导弹窗或智能功能弹窗仍挡在前景，先返回未就绪让外层关掉弹窗，绝不隔着遮罩盲点侧栏按钮！
+      const blockingDlg = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')).find((d) => {
+        const r = d.getBoundingClientRect();
+        return r.width > 260 && r.height > 160 && /開始創作|开始创作|开始创建|開始創建|智能功能|智慧功能|start creating|smart\\s*features/i.test(d.innerText || '');
+      });
+      if (blockingDlg) return { open: false, blocked: true, pt: null };
       const panel = document.querySelector(${JSON.stringify(SEL.sidePanel)})
         || document.querySelector(${JSON.stringify(SEL.promptBox)});
       if (panel && panel.getBoundingClientRect().width > 50) return { open: true };
       const btn = document.querySelector(${JSON.stringify(SEL.railBtn)})
         || Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
           const r = b.getBoundingClientRect();
-          return r.width > 12 && r.height > 12 && /AI\s*(?:影片|短片|视频|video)|veo|generate\s*video/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || ''));
+          return r.width > 12 && r.height > 12 && /AI\\s*(?:影片|短片|视频|video)|veo|generate\\s*video/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-tooltip') || '') + ' ' + (b.innerText || ''));
         });
       if (!btn) return { open: false, pt: null };
       const r = btn.getBoundingClientRect();
       return { open: false, pt: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } };
     })()`).catch(() => ({ open: false, pt: null }));
+    if (info.blocked) {
+      await dismissWelcomeModal(page, aspectRatio);
+      continue;
+    }
     if (info.open) return true;
     if (info.pt) {
       await page.clickAt(info.pt.x, info.pt.y);
@@ -688,7 +733,7 @@ async function uploadReferenceImage(page, imagePath) {
     const b = panel.querySelector(${JSON.stringify(SEL.uploadTrigger)})
       || Array.from(panel.querySelectorAll('button, [role="button"]')).find((x) => {
         const r = x.getBoundingClientRect();
-        return r.width > 12 && r.height > 12 && /(?:加入圖片|添加图片|新增圖片|上傳圖片|上传图片|add\s*image|upload|insert\s*image)/i.test((x.getAttribute('aria-label') || '') + ' ' + (x.getAttribute('data-tooltip') || '') + ' ' + (x.innerText || ''));
+        return r.width > 12 && r.height > 12 && /(?:加入圖片|添加图片|新增圖片|上傳圖片|上传图片|add\\s*image|upload|insert\\s*image)/i.test((x.getAttribute('aria-label') || '') + ' ' + (x.getAttribute('data-tooltip') || '') + ' ' + (x.innerText || ''));
       });
     if (!b) return null;
     b.scrollIntoView({ block: 'center' });
@@ -882,7 +927,7 @@ async function exportViaFileMenu(win, page, destFile) {
         const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
         const m = items.find((e) => {
           const r = e.getBoundingClientRect();
-          return r.width > 0 && /\.mp4|MP4/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''));
+          return r.width > 0 && /\\.mp4|MP4/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''));
         });
         if (!m) return null;
         const r = m.getBoundingClientRect();

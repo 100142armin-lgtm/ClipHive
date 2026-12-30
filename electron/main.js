@@ -18,6 +18,8 @@ const {
 const llm = require('./llm');
 const { generateTotp } = require('./totp');
 const { autofillScript, overlayScript, detectLoggedInScript } = require('./loginHelper');
+const { ChromeEngineManager, profileKeyForAccount } = require('./chromeEngine');
+const storageHygiene = require('./storageHygiene');
 const sheet = require('./sheetImporter');
 const multiLauncher = require('./multiLauncher');
 const commander = require('./commanderProtocol');
@@ -54,7 +56,7 @@ if (process.platform === 'darwin') {
   process.env.PATH = cur.join(':');
 }
 
-let mainWin, engine, api, activityLog;
+let mainWin, engine, api, activityLog, chromeEngine;
 let lastUpdateInfo = null;
 let downloadedUpdateFile = '';
 const accountWins = new Map();
@@ -387,8 +389,35 @@ function partitionForAccount(acc) {
   return `persist:${acc.platform}_${acc.id}`;
 }
 
-/** 每个账号独立持久化分区 + 独立代理 = 会话隔离，防关联封号 */
-async function openAccountWindow(acc, { show = true } = {}) {
+/** 判断同一 Chrome 资料夹（如 Google 1 登 3 通共享同邮箱）下是否有任何账号正在忙 */
+function isProfileBusy(acc) {
+  if (!engine || !acc) return false;
+  const key = profileKeyForAccount(acc);
+  return engine.state.accounts.some((a) => a.busy && profileKeyForAccount(a) === key);
+}
+
+/** 收集当前正在打开/使用中的浏览器分区与正版 Chrome 资料夹键，供手动清理和启动保洁跳过活跃会话 */
+function getActiveStorageLocks() {
+  const activePartitions = new Set();
+  if (engine) {
+    for (const [accId, w] of accountWins.entries()) {
+      if (!w || w.isDestroyed()) continue;
+      const a = engine.state.accounts.find((x) => x.id === accId);
+      if (a) activePartitions.add(String(partitionForAccount(a) || '').replace(/^persist:/i, ''));
+    }
+  }
+  const activeChromeKeys = new Set();
+  if (chromeEngine) {
+    for (const k of chromeEngine.workerSessions.keys()) activeChromeKeys.add(k);
+    for (const k of chromeEngine.pureLoginSessions.keys()) activeChromeKeys.add(k);
+  }
+  return { activePartitions, activeChromeKeys };
+}
+
+const chromeLoginProbes = new Map();
+
+/** 仅用于内置 Electron 浏览器引擎：每个账号独立持久化分区 + 独立代理 */
+async function openBuiltinAccountWindow(acc, { show = true } = {}) {
   let win = accountWins.get(acc.id);
   if (win && !win.isDestroyed()) { if (show) { win.show(); win.focus(); } return win; }
   const plat = byId(acc.platform);
@@ -405,8 +434,10 @@ async function openAccountWindow(acc, { show = true } = {}) {
     try {
       ses.webRequest.onBeforeSendHeaders((details, cb) => {
         const hdrs = details.requestHeaders || {};
+        // Google 登录鉴权域保持请求头与 navigator.userAgentData 原生一致，避免触发 BotGuard 不安全拦截
+        const isGoogleAuth = /^https?:\/\/accounts\.google\.com\//i.test(String(details.url || ''));
         for (const k of Object.keys(hdrs)) {
-          if (/^sec-ch-ua$/i.test(k) || /^sec-ch-ua-full-version-list$/i.test(k)) {
+          if (!isGoogleAuth && (/^sec-ch-ua$/i.test(k) || /^sec-ch-ua-full-version-list$/i.test(k))) {
             hdrs[k] = sanitizeSecChUa(hdrs[k]);
           } else if (/^user-agent$/i.test(k) && /Electron|ClipHive/i.test(String(hdrs[k] || ''))) {
             hdrs[k] = cleanUa;
@@ -462,15 +493,15 @@ async function openAccountWindow(acc, { show = true } = {}) {
       if (!cur) return;
       const wasLoggedIn = !!cur.loggedIn;
       const prof = (!win.isDestroyed()) ? await extractWindowProfile(win, acc.platform).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
-      const patch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
+      const patch = { loggedIn: true, sessionEngine: 'builtin', needsAttention: false, cooldownUntil: 0 };
       if (prof.displayName && !cur.displayName) patch.displayName = prof.displayName;
       if (prof.avatar) patch.avatar = prof.avatar;
       engine.updateAccount(acc.id, patch);
-      // 若为 Google 系账号（Flow / Vids / Gemini），自动同步同邮箱其他所有 Google 兄弟池的在线状态与头像昵称（1 登 3 通）
+      // 若为 Google 系账号（Flow / Vids / Gemini），自动同步同邮箱其他所有 Google 兄弟池的在线状态、引擎归属与头像昵称（1 登 3 通）
       if (GOOGLE_SHARED_PLATFORMS.includes(acc.platform) && acc.email) {
         const sibs = engine.state.accounts.filter((x) => x.id !== acc.id && GOOGLE_SHARED_PLATFORMS.includes(x.platform) && String(x.email || '').toLowerCase() === String(acc.email).toLowerCase());
         for (const sib of sibs) {
-          const sibPatch = { loggedIn: true, needsAttention: false, cooldownUntil: 0 };
+          const sibPatch = { loggedIn: true, sessionEngine: 'builtin', needsAttention: false, cooldownUntil: 0 };
           if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
           if (prof.avatar) sibPatch.avatar = prof.avatar;
           engine.updateAccount(sib.id, sibPatch);
@@ -516,6 +547,9 @@ async function openAccountWindow(acc, { show = true } = {}) {
     // 后台隐藏窗口（队员正在干活 / 额度检测）完全不注入任何登录辅助脚本，彻底零开销
     const visible = win.isVisible();
     if (!visible) return;
+    // 在 Google 官方登录域上保持 100% 纯净零 DOM 注入（绝不插浮窗/自动填表，避免触发「此浏览器或应用可能不安全」）
+    const curUrl = String(win.webContents.getURL() || '');
+    if (/^https?:\/\/accounts\.google\.com\//i.test(curUrl)) return;
     // 上一轮脚本还没返回时不叠加，防止主线程积压；全部返回后立即释放，不误丢 SPA 快速跳转事件
     if (injectBusy && !force) return;
     injectBusy = true;
@@ -627,17 +661,150 @@ async function openAccountWindow(acc, { show = true } = {}) {
   return win;
 }
 
+/** 正版 Chrome 纯登录窗口关闭后：静默用同一隔离资料夹探测登录态，自动上线 + 抓头像昵称 + 同步谷歌 1 登 3 通 + 测额度（按资料夹去重，防手动点「我已登完」与关窗回调并发竞态） */
+async function probeChromeLoginAfterClose(acc, source = 'close') {
+  if (!chromeEngine || !engine || !acc) return { ok: false, loggedIn: false };
+  const key = profileKeyForAccount(acc);
+  if (chromeLoginProbes.has(key)) return chromeLoginProbes.get(key);
+
+  const run = (async () => {
+    const cur = engine.state.accounts.find((a) => a.id === acc.id);
+    if (!cur) return { ok: false, loggedIn: false };
+    const plat = byId(cur.platform);
+    if (!plat) return { ok: false, loggedIn: false };
+    const wasLoggedIn = Boolean(cur.loggedIn);
+
+    // 等待 Chrome 完全把 Cookie/SQLite 刷盘并释放 SingletonLock
+    await new Promise((r) => setTimeout(r, 700));
+    if (chromeEngine.isPureLoginOpen(cur)) return { ok: false, loggedIn: false };
+
+    let win = null;
+    try {
+      win = await chromeEngine.openWorkerWindow(cur, {
+        show: false,
+        allowSystemNetwork: engine.state.settings.allowSystemNetwork !== false,
+        preferredBrowserId: engine.state.settings.chromeBrowserId || '',
+      });
+      await Promise.race([
+        win.loadURL(plat.url).catch(() => {}),
+        new Promise((r) => setTimeout(r, 25000)),
+      ]);
+      let det = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 1500 : 2500));
+        if (win.isDestroyed()) break;
+        det = await win.webContents.executeJavaScript(detectLoggedInScript(cur.platform, { ignoreTyping: true }), true).catch(() => null);
+        if (det && det.loggedIn) break;
+      }
+      if (det && det.loggedIn) {
+        const prof = (!win.isDestroyed()) ? await extractWindowProfile(win, cur.platform).catch(() => ({ displayName: '', avatar: '' })) : { displayName: '', avatar: '' };
+        const patch = { loggedIn: true, sessionEngine: 'chrome', needsAttention: false, cooldownUntil: 0, lastError: '' };
+        if (prof.displayName && !cur.displayName) patch.displayName = prof.displayName;
+        if (prof.avatar) patch.avatar = prof.avatar;
+        engine.updateAccount(cur.id, patch);
+        if (GOOGLE_SHARED_PLATFORMS.includes(cur.platform) && cur.email) {
+          const sibs = engine.state.accounts.filter((x) => x.id !== cur.id && GOOGLE_SHARED_PLATFORMS.includes(x.platform) && String(x.email || '').toLowerCase() === String(cur.email).toLowerCase());
+          for (const sib of sibs) {
+            const sibPatch = { loggedIn: true, sessionEngine: 'chrome', needsAttention: false, cooldownUntil: 0, lastError: '' };
+            if (prof.displayName && !sib.displayName) sibPatch.displayName = prof.displayName;
+            if (prof.avatar) sibPatch.avatar = prof.avatar;
+            engine.updateAccount(sib.id, sibPatch);
+          }
+        }
+        const how = wasLoggedIn
+          ? '正版 Chrome 关窗后已同步最新状态与额度'
+          : (source === 'manual' ? '已验证正版 Chrome 登录成功' : '正版 Chrome 关窗后自动识别上线');
+        activityLog && activityLog.add('ok', 'account', `${how}：[${plat.name}] ${prof.displayName ? `${prof.displayName} (${cur.email})` : cur.email} 已上线，可以接单干活`);
+        if (plat.adapterReady) {
+          await refreshAccountQuota(cur.id).catch(() => {});
+        }
+        if (win && !win.isDestroyed()) {
+          win.scheduleIdleClose(45000, () => isProfileBusy(cur));
+        }
+        return { ok: true, loggedIn: true };
+      }
+      if (win && !win.isDestroyed()) {
+        await win.destroy().catch(() => {});
+      }
+      return { ok: true, loggedIn: false };
+    } catch (e) {
+      if (win && !win.isDestroyed()) await win.destroy().catch(() => {});
+      return { ok: false, loggedIn: false, error: String(e && e.message ? e.message : e) };
+    }
+  })();
+
+  chromeLoginProbes.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (chromeLoginProbes.get(key) === run) chromeLoginProbes.delete(key);
+  }
+}
+
+/** 双引擎统一账号窗口入口：自动按单号绑定引擎(sessionEngine)/单号覆盖/用户登录选择路由「正版 Chrome 引擎」或「内置浏览器引擎」 */
+async function openAccountWindow(acc, { show = true, forLogin = false, forceEngine = '' } = {}) {
+  const plat = byId(acc.platform);
+  const pickedBrowser = chromeEngine ? chromeEngine.pickBrowser(engine ? (engine.state.settings.chromeBrowserId || '') : '') : null;
+  let resolved;
+  if (forceEngine === 'chrome') {
+    if (!pickedBrowser) throw new Error('本机未检测到 Chrome / Edge / Brave 浏览器，请选择内置浏览器登录或先安装 Google Chrome');
+    resolved = { engine: 'chrome', browser: pickedBrowser };
+  } else if (forceEngine === 'builtin') {
+    resolved = { engine: 'builtin', browser: pickedBrowser };
+  } else {
+    resolved = chromeEngine
+      ? chromeEngine.resolveEngineForAccount(acc, engine ? engine.state.settings : {})
+      : { engine: 'builtin', browser: null };
+  }
+
+  if (resolved.engine === 'chrome') {
+    const allowSys = engine ? engine.state.settings.allowSystemNetwork !== false : true;
+    const prefBrowser = engine ? (engine.state.settings.chromeBrowserId || '') : '';
+    if (forLogin) {
+      // 若该队员正在干活或遇到验证码需要人工介入，且后台 CDP Chrome 窗口正开着，直接把它拉到主屏正中供用户实时查看/过验证
+      const existingWorker = chromeEngine.getWorkerWindow(acc);
+      if (existingWorker && (acc.busy || acc.needsAttention)) {
+        await existingWorker.show();
+        return { ok: true, mode: 'chrome_worker_shown', browserName: resolved.browser ? resolved.browser.name : 'Chrome' };
+      }
+      // 否则启动 100% 原生纯净正版 Chrome（零调试端口、零脚本注入），彻底通过 Google 等严格安全校验
+      const full = engine ? engine.state.accounts.find((a) => a.id === acc.id) : acc;
+      const targetUrl = full && full.loggedIn ? plat.url : plat.loginUrl;
+      const res = await chromeEngine.launchPureLogin(acc, {
+        targetUrl,
+        allowSystemNetwork: allowSys,
+        preferredBrowserId: prefBrowser,
+        onExit: () => {
+          probeChromeLoginAfterClose(acc, 'close').catch(() => {});
+        },
+      });
+      activityLog && activityLog.add('info', 'account', `已打开正版 ${res.browserName} 独立隔离窗口登录 [${plat.name}] ${acc.email}（登录完成后直接关闭该 Chrome 窗口，软件会自动识别上线并刷新额度）`);
+      return { ok: true, mode: 'chrome_pure_login', browserName: res.browserName, alreadyOpen: !!res.alreadyOpen };
+    }
+    // 后台干活 / 测额度 / 截屏监控：通过本地回环 CDP 复用同一个独立隔离资料夹
+    const win = await chromeEngine.openWorkerWindow(acc, {
+      show: !!show,
+      allowSystemNetwork: allowSys,
+      preferredBrowserId: prefBrowser,
+    });
+    return win;
+  }
+
+  return openBuiltinAccountWindow(acc, { show });
+}
+
 function createMainWindow() {
   mainWin = new BrowserWindow({ width: 1360, height: 860, minWidth: 1100, minHeight: 700, backgroundColor: '#0b1020', title: 'ClipHive 影巢', icon: resolveAppIconPath(), webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, webviewTag: true } });
   mainWin.setMenuBarVisibility(false);
   if (process.env.VITE_DEV) mainWin.loadURL('http://localhost:5173'); else mainWin.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
-  // 关闭主窗口时同步销毁所有后台隐藏的账号窗口并彻底退出，防止残留进程占端口
+  // 关闭主窗口时同步销毁所有后台隐藏的账号窗口与 ClipHive 拉起的正版 Chrome 队员进程（绝不碰用户私人 Chrome）
   mainWin.on('closed', () => {
     mainWin = null;
     for (const w of accountWins.values()) {
       try { if (w && !w.isDestroyed()) w.destroy(); } catch { /* ignore */ }
     }
     accountWins.clear();
+    if (chromeEngine) chromeEngine.closeAll().catch(() => {});
     multiLauncher.cleanupAll();
     if (engine) engine.stop();
     if (api) { try { api.close(); } catch { /* ignore */ } }
@@ -700,6 +867,10 @@ async function refreshAccountQuota(id) {
     engine.updateAccount(id, { quota: { ...(acc.quota || {}), error: msg, checkedAt: Date.now() } });
     activityLog && activityLog.error('account', `账号 ${acc.email} 检查额度失败`, msg);
     return { ok: false, error: msg };
+  } finally {
+    if (win && win.isChromeEngine && !win.isDestroyed()) {
+      win.scheduleIdleClose(45000, () => isProfileBusy(acc));
+    }
   }
 }
 
@@ -834,6 +1005,9 @@ function setupIpc() {
     if (next.flowModel !== undefined) next.flowModel = String(next.flowModel || '').trim().slice(0, 100);
     if (next.flowProject !== undefined) next.flowProject = String(next.flowProject || '').trim().slice(0, 300);
     if (next.geminiAllowVideo !== undefined) next.geminiAllowVideo = Boolean(next.geminiAllowVideo);
+    if (next.engineOverride !== undefined) {
+      next.engineOverride = ['chrome', 'builtin'].includes(next.engineOverride) ? next.engineOverride : '';
+    }
     engine.updateAccount(id, next);
   });
   h('account:totp', (id) => {
@@ -841,11 +1015,26 @@ function setupIpc() {
     if (!a || !a.totp) return null;
     return generateTotp(dec(a.totp));
   });
-  h('account:remove', (id) => {
+  h('account:remove', async (id) => {
+    const target = engine.state.accounts.find((x) => x.id === id);
     const w = accountWins.get(id);
     if (w && !w.isDestroyed()) { try { w.destroy(); } catch { /* ignore */ } }
     accountWins.delete(id);
     engine.removeAccount(id);
+    if (target) {
+      const partName = partitionForAccount(target);
+      const stillSharedPart = engine.state.accounts.some((x) => partitionForAccount(x) === partName);
+      if (!stillSharedPart) {
+        storageHygiene.removeOrphanPartitionDir(app.getPath('userData'), partName);
+      }
+      if (chromeEngine) {
+        const key = profileKeyForAccount(target);
+        const stillSharedChrome = engine.state.accounts.some((x) => profileKeyForAccount(x) === key);
+        if (!stillSharedChrome) {
+          await chromeEngine.clearProfileCache(target).catch(() => {});
+        }
+      }
+    }
   });
   h('account:cloneGoogle', (id, wantedTarget = '') => {
     const src = engine.state.accounts.find((x) => x.id === id);
@@ -858,12 +1047,17 @@ function setupIpc() {
     for (const targetPlat of targets) {
       const exists = engine.state.accounts.find((x) => x.platform === targetPlat && String(x.email || '').toLowerCase() === String(src.email || '').toLowerCase());
       if (exists) {
-        if (src.loggedIn && !exists.loggedIn) engine.updateAccount(exists.id, { loggedIn: true });
+        if (src.loggedIn && !exists.loggedIn) {
+          const syncPatch = { loggedIn: true, sessionEngine: src.sessionEngine || 'builtin' };
+          if (src.displayName && !exists.displayName) syncPatch.displayName = src.displayName;
+          if (src.avatar && !exists.avatar) syncPatch.avatar = src.avatar;
+          engine.updateAccount(exists.id, syncPatch);
+        }
         existingIds.push({ platform: targetPlat, id: exists.id });
         continue;
       }
-      const newId = engine.addAccount({ platform: targetPlat, email: src.email, displayName: src.displayName || '', avatar: src.avatar || '', password: src.password, totp: src.totp, proxy: src.proxy, note: src.note });
-      if (src.loggedIn) engine.updateAccount(newId, { loggedIn: true });
+      const newId = engine.addAccount({ platform: targetPlat, email: src.email, displayName: src.displayName || '', avatar: src.avatar || '', password: src.password, totp: src.totp, proxy: src.proxy, note: src.note, sessionEngine: src.sessionEngine || '', engineOverride: src.engineOverride || '' });
+      if (src.loggedIn) engine.updateAccount(newId, { loggedIn: true, sessionEngine: src.sessionEngine || 'builtin' });
       created.push({ platform: targetPlat, id: newId });
     }
     if (created.length) {
@@ -873,7 +1067,57 @@ function setupIpc() {
     const first = created[0] || existingIds[0] || { platform: targets[0] || '', id: '' };
     return { ok: true, existed: created.length === 0, created, targetPlat: first.platform, id: first.id };
   });
-  h('account:login', async (id) => { const a = engine.state.accounts.find((x) => x.id === id); if (a) await openAccountWindow(a, { show: true }); });
+  h('browser:engineInfo', () => {
+    if (!chromeEngine) return { detected: [], preferred: 'builtin', active: 'builtin', chromeAvailable: false, chromeName: '', chromeId: '', activeLoginKeys: [] };
+    return chromeEngine.getEngineInfo(engine ? engine.state.settings : {});
+  });
+  h('account:login', async (id, chosenEngine = '') => {
+    const a = engine.state.accounts.find((x) => x.id === id);
+    if (!a) return { ok: false, mode: 'missing' };
+    const want = ['chrome', 'builtin'].includes(chosenEngine) ? chosenEngine : '';
+    if (want) {
+      // 用户在登录弹窗明确选择了引擎：记录为该号的归属引擎并清掉旧覆盖，后续派单/测额度全部自动沿用此引擎
+      engine.updateAccount(a.id, { sessionEngine: want, engineOverride: '' });
+    }
+    const latest = engine.state.accounts.find((x) => x.id === id) || a;
+    const r = await openAccountWindow(latest, { show: true, forLogin: true, forceEngine: want });
+    if (r && r.mode) return r;
+    return { ok: true, mode: 'builtin' };
+  });
+  h('account:finishLogin', async (id) => {
+    const a = engine.state.accounts.find((x) => x.id === id);
+    if (!a) return { ok: false, loggedIn: false, error: '账号不存在' };
+    if (chromeEngine) {
+      await chromeEngine.closePureLogin(a).catch(() => {});
+      return probeChromeLoginAfterClose(a, 'manual');
+    }
+    return { ok: false, loggedIn: false };
+  });
+  h('account:clearCache', async (id) => {
+    const a = engine.state.accounts.find((x) => x.id === id);
+    if (!a) throw new Error('账号不存在');
+    if (a.busy || isProfileBusy(a)) throw new Error('该队员（或共享同谷歌登录态的关联队员）正在执行任务，请稍后再清除登录缓存');
+    // 1) 关闭并清空该账号的正版 Chrome 独立隔离资料夹
+    if (chromeEngine) {
+      await chromeEngine.clearProfileCache(a).catch(() => {});
+    }
+    // 2) 关闭并清空该账号的内置 Electron 分区会话缓存
+    const bw = accountWins.get(id);
+    if (bw && !bw.isDestroyed()) { try { bw.destroy(); } catch { /* ignore */ } }
+    accountWins.delete(id);
+    try {
+      const ses = session.fromPartition(partitionForAccount(a));
+      await ses.clearStorageData();
+      await ses.clearCache();
+    } catch { /* ignore */ }
+    engine.updateAccount(id, { loggedIn: false, sessionEngine: '', needsAttention: false, lastError: '' });
+    if (GOOGLE_SHARED_PLATFORMS.includes(a.platform) && a.email) {
+      const sibs = engine.state.accounts.filter((x) => x.id !== a.id && GOOGLE_SHARED_PLATFORMS.includes(x.platform) && String(x.email || '').toLowerCase() === String(a.email).toLowerCase());
+      for (const sib of sibs) engine.updateAccount(sib.id, { loggedIn: false, sessionEngine: '', needsAttention: false, lastError: '' });
+    }
+    activityLog && activityLog.add('info', 'account', `🧹 已清空 [${byId(a.platform)?.name || a.platform}] ${a.email} 的独立浏览器登录缓存（不影响你的私人 Chrome），请重新点「🔑 登录」`);
+    return { ok: true };
+  });
   h('account:markLoggedIn', (id, v) => engine.updateAccount(id, { loggedIn: !!v, needsAttention: false, cooldownUntil: 0, quotaExhaustedUntil: 0, consecutiveFails: 0, lastError: '' }));
   h('account:clearCooldown', (id) => {
     const a = engine.state.accounts.find((x) => x.id === id);
@@ -894,9 +1138,13 @@ function setupIpc() {
   h('worker:screenshot', async (id, openIfClosed = false) => {
     const a = engine.state.accounts.find((x) => x.id === id);
     if (!a) throw new Error('账号不存在');
-    let win = accountWins.get(id);
+    let win = (chromeEngine && chromeEngine.getWorkerWindow(a)) || accountWins.get(id);
     if ((!win || win.isDestroyed()) && openIfClosed) {
       win = await openAccountWindow(a, { show: false });
+      const plat = byId(a.platform);
+      if (win && win.isChromeEngine && (!win.webContents.getURL() || win.webContents.getURL() === 'about:blank') && plat && plat.url) {
+        await win.loadURL(plat.url).catch(() => {});
+      }
       await new Promise((r) => setTimeout(r, 1200));
     }
     if (!win || win.isDestroyed()) return { ok: false, reason: '该队员后台窗口当前未打开（可点「打开窗口」或等派单后查看）' };
@@ -1413,14 +1661,65 @@ function setupIpc() {
       cloudFolder: cred && fid ? `Google 云盘文件夹 (${fid})` : (localRes?.cloudFolder || ''),
     };
   });
-  h('cache:stats', () => ({ ...engine.getCacheStats(), dataDir: engine.dataDir }));
-  h('cache:clean', (opt = {}) => {
+  h('cache:stats', () => {
+    const base = engine.getCacheStats();
+    const browser = storageHygiene.getBrowserCacheStats({
+      userDataDir: app.getPath('userData'),
+      dataDir: engine.dataDir,
+      accounts: engine.state.accounts,
+      partitionForAccount,
+      profileKeyForAccount,
+    });
+    return { ...base, ...browser, dataDir: engine.dataDir };
+  });
+  h('cache:clean', async (opt = {}) => {
     const includeExports = Boolean(opt && opt.includeExports);
+    const includeBrowserCache = opt && opt.includeBrowserCache !== undefined ? Boolean(opt.includeBrowserCache) : true;
     const res = engine.cleanAllUnusedAssets({ includeExports });
+    const stale = storageHygiene.pruneStaleAppFiles({ dataDir: engine.dataDir });
+    let browserRes = { deletedFiles: 0, freedBytes: 0, freedMB: 0, removedOrphans: 0 };
+    if (includeBrowserCache) {
+      // 仅对磁盘上已存在的内置分区调用 Electron 原生 session.clearCache()，避免为纯 Chrome 号创建空分区目录
+      const { activePartitions, activeChromeKeys } = getActiveStorageLocks();
+      const partsRoot = path.join(app.getPath('userData'), 'Partitions');
+      const clearedParts = new Set();
+      for (const a of engine.state.accounts) {
+        try {
+          const partSpec = partitionForAccount(a);
+          const partName = String(partSpec || '').replace(/^persist:/i, '');
+          if (!partName || clearedParts.has(partName)) continue;
+          if (!activePartitions.has(partName) && !fs.existsSync(path.join(partsRoot, partName))) continue;
+          clearedParts.add(partName);
+          const ses = session.fromPartition(partSpec);
+          await ses.clearCache().catch(() => {});
+        } catch { /* ignore */ }
+      }
+      browserRes = storageHygiene.cleanBrowserCaches({
+        userDataDir: app.getPath('userData'),
+        dataDir: engine.dataDir,
+        accounts: engine.state.accounts,
+        partitionForAccount,
+        profileKeyForAccount,
+        activePartitions,
+        activeChromeKeys,
+        onlyOverMB: 0,
+      });
+    }
+    const totalDeleted = res.deletedFiles + stale.deletedFiles + browserRes.deletedFiles;
+    const totalFreedBytes = res.freedBytes + stale.freedBytes + browserRes.freedBytes;
+    const totalFreedMB = Number((totalFreedBytes / (1024 * 1024)).toFixed(2));
     activityLog && activityLog.add('ok', 'system', includeExports
-      ? `手动清空缓存与历史成片（exports）：删掉 ${res.deletedFiles} 个文件，释放 ${res.freedMB} MB 磁盘空间`
-      : `手动清理缓存：删掉 ${res.deletedFiles} 个素材/中间文件，释放 ${res.freedMB} MB 磁盘空间`);
-    return res;
+      ? `手动清空缓存、浏览器冗余缓存与历史成片（exports）：删掉 ${totalDeleted} 个文件，释放 ${totalFreedMB} MB 磁盘空间（所有账号登录态完整保留）`
+      : `手动清理缓存与浏览器冗余缓存：删掉 ${totalDeleted} 个文件，释放 ${totalFreedMB} MB 磁盘空间（成片与所有账号登录态完整保留）`);
+    return {
+      ok: true,
+      deletedFiles: totalDeleted,
+      freedBytes: totalFreedBytes,
+      freedMB: totalFreedMB,
+      browserFreedMB: browserRes.freedMB,
+      removedOrphans: browserRes.removedOrphans,
+      includeExports,
+    };
   });
   h('cache:openDir', (sub = '') => {
     if (sub === '__cloud__') {
@@ -1500,6 +1799,7 @@ function setupIpc() {
       cloudFolder: engine.state.settings.cloudFolder || '',
       paused: !!engine.paused,
       lockedPlatform: engine.state.settings.lockedPlatform || '',
+      genMode: engine.state.settings.genMode || 'auto',
       teamSop: engine.state.settings.teamSop || '',
       motionPresetLine: motionPresets.briefingLine(activeMotion),
       scriptBible: engine.state.settings.scriptBible || '',
@@ -1832,14 +2132,37 @@ function setupIpc() {
         } else if (act.action === 'create_story') {
           const globalLock = engine.state.settings.lockedPlatform || '';
           const strictPlatform = Boolean(act.strictPlatform || globalLock);
-          const wantWithImage = Boolean(act.withImage || act.with_image);
+          const genMode = ['auto', 't2v', 'i2v'].includes(engine.state.settings.genMode) ? engine.state.settings.genMode : 'auto';
           const rawDeliveryPre = String(act.deliveryMode || act.delivery_mode || '').trim().toLowerCase();
           const preImageOnly = rawDeliveryPre === 'image_only' || Boolean(act.imageOnly) || (!rawDeliveryPre && engine.state.settings.deliveryMode === 'image_only');
-          // Google Vids 仅支持视频、不支持单生静图；当请求「先全镜生首帧图再转视频」或纯生图时，自由模式下自动优先走支持生图的池
+          const hasPreSuppliedImgs = Boolean(
+            String(act.anchorImageUrl || act.anchor_image_url || act.imageUrl || act.image_url || '').trim() ||
+            (Array.isArray(act.images) && act.images.length) ||
+            (Array.isArray(act.shots) && act.shots.some((sh) => sh && String(sh.imageUrl || sh.image_url || sh.imagePath || sh.image || '').trim()))
+          );
+          let wantWithImage = Boolean(act.withImage || act.with_image);
+          let genModeNote = '';
+          if (!preImageOnly) {
+            if (genMode === 't2v' && wantWithImage) {
+              wantWithImage = false;
+              genModeNote = '（已按「✍️ 文生视频」模式自动跳过首帧生图，直接文生视频开拍）';
+            } else if (genMode === 'i2v' && !hasPreSuppliedImgs && !wantWithImage) {
+              wantWithImage = true;
+              genModeNote = '（已按「🖼️ 图生视频」模式自动启用先出首帧图定妆再转视频）';
+            }
+          }
+          // Google Vids 仅支持视频（文生视频 + 图生视频）、不支持单生静图：
+          // - 自由调度时若需生图，自动切至支持生图的健康池；
+          // - 硬锁 Google Vids 且非「仅出图/强锁图生」时，自动降级为「✍️ Vids 直接文生视频 + 尾帧接力」，彻底杜绝卡死不动！
           let reqPlat = act.platform || globalLock || 'flow';
-          if ((wantWithImage || preImageOnly) && reqPlat === 'vids' && !strictPlatform) {
-            const imgPool = engine.quotas().find((q) => ['flow', 'gemini', 'chatgpt', 'muse', 'dreamina', 'vidu'].includes(q.platform) && q.adapterReady && q.usable > 0);
-            if (imgPool) reqPlat = imgPool.platform;
+          if ((wantWithImage || preImageOnly) && reqPlat === 'vids') {
+            if (!strictPlatform) {
+              const imgPool = engine.quotas().find((q) => ['flow', 'gemini', 'chatgpt', 'muse', 'dreamina', 'vidu'].includes(q.platform) && q.adapterReady && q.usable > 0);
+              if (imgPool) reqPlat = imgPool.platform;
+            } else if (!preImageOnly && genMode !== 'i2v') {
+              wantWithImage = false;
+              genModeNote = '（Google Vids 不支持单独生静图，已自动切换为「✍️ Vids 直接文生视频 + 尾帧接力」开拍）';
+            }
           }
           const pf = preflightPlatform(reqPlat, strictPlatform, {
             needVideo: !preImageOnly && !wantWithImage,
@@ -1851,11 +2174,16 @@ function setupIpc() {
             continue;
           }
           const platform = pf.platform;
-          if (wantWithImage && platform === 'vids') {
-            const msgV = 'Google Vids 暂不支持独立生成首帧静图，请切换至 Google Flow（免费生图）或 Muse AI，或改为直接传入现成首帧图拍视频';
+          if ((wantWithImage || preImageOnly) && platform === 'vids') {
+            const msgV = preImageOnly
+              ? 'Google Vids 仅支持生成视频，不支持「仅出图」模式，请解除平台硬锁或切换至 Google Flow / Gemini / Muse'
+              : '你同时开启了「🖼️ 图生视频」与「🔒 硬锁 Google Vids」，但未传入本地首帧图且 Vids 不支持单独生图；请传本地首帧图、解除硬锁（先用 Flow 免费生图再转 Vids）或切到「✍️ 文生视频」';
             activityLog && activityLog.add('warn', 'commander', msgV);
             results.push(`⚠️ ${msgV}`);
             continue;
+          }
+          if (genModeNote) {
+            activityLog && activityLog.add('info', 'commander', `生成模式生效${genModeNote}`);
           }
           const qcCriteria = String(act.qcCriteria || act.qc_criteria || act.requirements || '').trim();
           const characterProfile = String(act.characterProfile || act.character_profile || '').trim();
@@ -2289,7 +2617,7 @@ function setupIpc() {
     // Windows 退出旧进程避免文件占用；macOS 保持短暂缓冲让 Finder 打开 DMG 后提示拖入替换
     setTimeout(() => {
       if (process.platform === 'win32') {
-        try { multiLauncher.cleanupAll(); engine && engine.stop(); api && api.close(); } catch { /* ignore */ }
+        try { chromeEngine && chromeEngine.closeAll(); multiLauncher.cleanupAll(); engine && engine.stop(); api && api.close(); } catch { /* ignore */ }
         app.exit(0);
       }
     }, 900);
@@ -2408,6 +2736,15 @@ if (!gotLock) {
       dir: dataDir,
       onEntry: (e) => mainWin && !mainWin.isDestroyed() && mainWin.webContents.send('log:entry', e),
     });
+    chromeEngine = new ChromeEngineManager({
+      dataDir,
+      getScreenInfo: () => ({
+        workArea: screen.getPrimaryDisplay().workArea,
+        allDisplays: screen.getAllDisplays(),
+      }),
+      appFetch,
+      log: activityLog,
+    });
     // 主动异常聚合器：把 12 秒内的突发告警合并为一份清晰战况主动推送给队长应变（防刷屏）
     let incidentBuf = [];
     let incidentTimer = null;
@@ -2498,19 +2835,27 @@ if (!gotLock) {
           fileName: path.basename(prj.finalFile),
           fetchFn: appFetch,
         });
-        // 若该项目来自 Google 任务表，自动回写表格「状态」列
+        // 若该项目来自 Google 任务表，自动智能分列回写「状态 / 成品链接 / 质检结果」单元格
         if (up && up.ok && prj.sheetUrl && prj.sheetRowIndex !== undefined && prj.sheetRowIndex >= 0) {
-          gdrive.updateSheetCell({
+          const shots = Array.isArray(prj.shots) ? prj.shots : [];
+          const ar = (engine.state.settings.aspectRatio || '9:16') === '16:9' ? '16:9横屏' : '9:16竖屏';
+          const aiScores = shots.map((sh) => Number(sh.aiQc && sh.aiQc.score)).filter((n) => Number.isFinite(n) && n > 0);
+          const aiNote = shots.map((sh) => sh.aiQc && sh.aiQc.reason).filter(Boolean).slice(-1)[0] || '';
+          const qcText = aiScores.length
+            ? `质检合格：${ar}·${shots.length}镜，AI审片均分${(aiScores.reduce((a, b) => a + b, 0) / aiScores.length).toFixed(1)}/10${aiNote ? `（${String(aiNote).replace(/\s+/g, ' ').slice(0, 48)}）` : ''}`
+            : `质检合格：${ar}·${shots.length || 1}镜，审核通过`;
+          gdrive.writeBackSheetCompletion({
             credential: cred,
             sheetUrl: prj.sheetUrl,
             rowIndex: prj.sheetRowIndex,
-            column: '状态',
-            value: `已完成 ${up.webViewLink || ''}`.trim(),
+            statusValue: '已完成',
+            linkValue: up.webViewLink || '',
+            qcValue: qcText,
             fetchFn: appFetch,
           }).then((r) => {
-            activityLog && activityLog.add('ok', 'cloud', `已自动回写任务表 ${r.range} 为「已完成」`);
+            activityLog && activityLog.add('ok', 'cloud', `已自动精准回写任务表：${r.range}`);
           }).catch((se) => {
-            activityLog && activityLog.error('cloud', `成片已上云，但自动回写表格状态失败`, se.message || se);
+            activityLog && activityLog.error('cloud', `成片已上云，但自动回写表格失败`, se.message || se);
           });
         }
         return up;
@@ -2537,6 +2882,11 @@ if (!gotLock) {
 
     realDriver = makeRealDriver(adapters, openAccountWindow, {
       ensureFfmpegFn: () => ffmpegMgr.ensureFfmpeg(dataDir, appFetch, { arch: getEffectiveArch() }),
+      onWindowRelease: (account, win) => {
+        if (win && win.isChromeEngine && !win.isDestroyed()) {
+          win.scheduleIdleClose(90000, () => isProfileBusy(account));
+        }
+      },
       alignSubtitlesFn: async ({ audioFile, text, duration }) => {
         const c = engine.state.settings.llm;
         if (!c || !c.key) return null;
@@ -2556,7 +2906,9 @@ if (!gotLock) {
     api = startApi(engine, 8765, appFetch);
     setupIpc();
     createMainWindow();
-    activityLog.add('ok', 'system', `ClipHive 影巢 v${pkg.version || '1.0.0'} 已启动（当前为${engine.state.settings.mode === 'real' ? '真实网页模式' : '演示模式'}，已载入 ${engine.state.accounts.length} 个队员账号、${engine.state.projects.length} 个项目${engine.paused ? '；检测到上次未完成任务，已默认暂停派单，点顶部「▶ 继续开工」即可恢复' : ''}）`);
+    const engInfo = chromeEngine.getEngineInfo(engine.state.settings);
+    const engLabel = engInfo.active === 'chrome' ? `正版 ${engInfo.chromeName}（独立隔离）` : '内置浏览器引擎';
+    activityLog.add('ok', 'system', `ClipHive 影巢 v${pkg.version || '1.0.0'} 已启动（${engine.state.settings.mode === 'real' ? '真实网页模式' : '演示模式'} · 浏览器引擎：${engLabel} · 已载入 ${engine.state.accounts.length} 个队员账号、${engine.state.projects.length} 个项目${engine.paused ? '；检测到上次未完成任务，已默认暂停派单，点顶部「▶ 继续开工」即可恢复' : ''}）`);
     if (isRunningUnderRosetta()) {
       activityLog.add('warn', 'system', '⚠️ 检测到当前在 Apple Silicon (M 系列芯片) 上运行了 Intel x64 版本（经 Rosetta 2 转译会导致登录打字偏卡）。点顶部「检查更新 / 一键更新」将自动为你下载原生 arm64 高速版！');
     }
@@ -2580,6 +2932,27 @@ if (!gotLock) {
           });
       }
     }, 3000);
+    // 启动 10 秒后静默自动保洁：清理孤儿账号残留目录 + 超 7 天旧日志 + 超 3 天旧安装包 + 膨胀超 200MB 的非活跃浏览器纯缓存（100% 保留所有登录态）
+    setTimeout(() => {
+      try {
+        const stale = storageHygiene.pruneStaleAppFiles({ dataDir });
+        const { activePartitions, activeChromeKeys } = getActiveStorageLocks();
+        const bClean = storageHygiene.cleanBrowserCaches({
+          userDataDir: app.getPath('userData'),
+          dataDir,
+          accounts: engine.state.accounts,
+          partitionForAccount,
+          profileKeyForAccount,
+          activePartitions,
+          activeChromeKeys,
+          onlyOverMB: 200,
+        });
+        const freedMB = Number(((stale.freedBytes + bClean.freedBytes) / (1024 * 1024)).toFixed(1));
+        if (freedMB >= 5 || bClean.removedOrphans > 0) {
+          activityLog && activityLog.add('info', 'system', `🧹 启动自动保洁：已静默清理冗余浏览器与临时缓存，释放 ${freedMB} MB 磁盘空间${bClean.removedOrphans > 0 ? `（含 ${bClean.removedOrphans} 个已删账号孤儿目录）` : ''}，所有账号登录态完整保留`);
+        }
+      } catch { /* ignore */ }
+    }, 10000);
     // 启动 6 秒后在后台静默检查一次软件更新（有新版则在顶部亮起「一键更新」胶囊，无新版零打扰）
     setTimeout(() => {
       const repo = updater.normalizeRepo(engine.state.settings.updateRepo || pkg.updateRepo || updater.DEFAULT_REPO);
@@ -2601,4 +2974,4 @@ if (!gotLock) {
     }, 6000);
   });
 }
-app.on('window-all-closed', () => { multiLauncher.cleanupAll(); engine && engine.stop(); api && api.close(); app.quit(); });
+app.on('window-all-closed', () => { if (chromeEngine) chromeEngine.closeAll().catch(() => {}); multiLauncher.cleanupAll(); engine && engine.stop(); api && api.close(); app.quit(); });

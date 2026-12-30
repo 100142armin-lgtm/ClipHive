@@ -123,3 +123,66 @@ test('Google 表格 ID/列号转换与单元格自动回写', async () => {
   assert.equal(res.range, "'任务单'!C4");
   assert.equal(writtenBody.values[0][0], '已完成');
 });
+
+test('智能分列回写 Google 表格：精准区分「素材链接」与「成品链接」，并同步回填状态/成品链接/质检结果', async () => {
+  // 1. 含「状态 / 成品链接 / 质检结果」三列的完整团队表
+  const pFull = gd.resolveSheetWritebackPlan(
+    ['序号', '素材链接', '状态', '成品链接', '质检结果', '领取'],
+    { statusValue: '已完成', linkValue: 'https://drive.google.com/file/d/abc/view', qcValue: '质检合格：9:16竖屏' }
+  );
+  assert.equal(pFull.statusCol, 2);
+  assert.equal(pFull.linkCol, 3); // 绝不误命中索引 1 的「素材链接」
+  assert.equal(pFull.qcCol, 4);
+  assert.deepEqual(pFull.updates, [
+    { colIdx: 2, field: '状态', value: '已完成' },
+    { colIdx: 3, field: '成品链接', value: 'https://drive.google.com/file/d/abc/view' },
+    { colIdx: 4, field: '质检结果', value: '质检合格：9:16竖屏' },
+  ]);
+
+  // 2. 只有「状态」列的简化表：向后兼容合并写入
+  const pSimple = gd.resolveSheetWritebackPlan(
+    ['文案', '素材链接', '状态'],
+    { statusValue: '已完成', linkValue: 'https://drive.google.com/file/d/xyz/view', qcValue: '质检合格' }
+  );
+  assert.equal(pSimple.linkCol, -1);
+  assert.equal(pSimple.qcCol, -1);
+  assert.deepEqual(pSimple.updates, [
+    { colIdx: 2, field: '状态', value: '已完成 https://drive.google.com/file/d/xyz/view' },
+  ]);
+
+  // 3. 端到端 batchUpdate 请求验证
+  let batchBody = null;
+  const mockFetch = async (url, init = {}) => {
+    if (url.includes('oauth2.googleapis.com/token')) return { ok: true, status: 200, json: async () => ({ access_token: 'tok' }) };
+    if (url.includes('fields=sheets')) return { ok: true, status: 200, json: async () => ({ sheets: [{ properties: { sheetId: 0, title: 'Sheet1' } }] }) };
+    if (url.includes('values:batchUpdate')) {
+      batchBody = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({ totalUpdatedCells: 3 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ values: [['序号', '素材链接', '状态', '成品链接', '质检结果', '领取']] }) };
+  };
+
+  const r = await gd.writeBackSheetCompletion({
+    credential: { mode: 'oauth', client_id: 'cid', client_secret: 'sec', refresh_token: 'ref' },
+    sheetUrl: 'https://docs.google.com/spreadsheets/d/1DemoSheetIdExample000000000000000000000001/edit#gid=0',
+    rowIndex: 0,
+    statusValue: '已完成',
+    linkValue: 'https://drive.google.com/file/d/abc/view',
+    qcValue: '质检合格：9:16竖屏·6镜',
+    fetchFn: mockFetch,
+  });
+  assert.equal(r.ok, true);
+  assert.equal(batchBody.data.length, 3);
+  assert.deepEqual(batchBody.data[0], { range: "'Sheet1'!C2", values: [['已完成']] });
+  assert.deepEqual(batchBody.data[1], { range: "'Sheet1'!D2", values: [['https://drive.google.com/file/d/abc/view']] });
+  assert.deepEqual(batchBody.data[2], { range: "'Sheet1'!E2", values: [['质检合格：9:16竖屏·6镜']] });
+});
+
+test('sanitizeSheetCellValue 防护电子表格公式注入同时保留普通链接与中文文本', () => {
+  assert.equal(gd.sanitizeSheetCellValue('=IMPORTXML("http://evil.test","//a")'), '\'=IMPORTXML("http://evil.test","//a")');
+  assert.equal(gd.sanitizeSheetCellValue('+cmd|"/c calc"!A0'), '\'+cmd|"/c calc"!A0');
+  assert.equal(gd.sanitizeSheetCellValue('-1+1'), '\'-1+1');
+  assert.equal(gd.sanitizeSheetCellValue('@SUM(A1:A2)'), '\'@SUM(A1:A2)');
+  assert.equal(gd.sanitizeSheetCellValue('https://drive.google.com/file/d/abc/view'), 'https://drive.google.com/file/d/abc/view');
+  assert.equal(gd.sanitizeSheetCellValue('已完成'), '已完成');
+});
